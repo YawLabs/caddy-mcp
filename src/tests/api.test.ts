@@ -2812,7 +2812,7 @@ describe("api", () => {
       expect(res).toEqual({ ok: false, status: 400, error: `${ERROR_JSON}\n` });
     });
 
-    // caddyserver/caddy#7267 (open, milestoned v2.11.5): the failure becomes a
+    // caddyserver/caddy#7267 (released in v2.11.6): the failure becomes a
     // real 400 whose one JSON object carries both parts. Read from the PR's
     // diff, never run. A non-2xx needs no special handling -- the body comes
     // through verbatim -- so this pins that both parts stay visible.

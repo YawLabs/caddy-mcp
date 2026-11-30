@@ -3877,7 +3877,7 @@ describe("tool handler behavior", () => {
         expect(snaps[0].config).toEqual(prior);
       });
 
-      // caddyserver/caddy#7267 (open, milestoned v2.11.5; read from its diff,
+      // caddyserver/caddy#7267 (released in v2.11.6; read from its diff,
       // never run) moves the failure to a real 400 with both parts in one object.
       it("shows both parts of the post-#7267 failure shape too", async () => {
         const result = await loadThroughRealApi(

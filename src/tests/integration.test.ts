@@ -1016,8 +1016,8 @@ describe.skipIf(!RUN)("integration: live Caddy admin API", () => {
     // load as a success, pushed a "pre-load" snapshot of a config that was never
     // replaced, and printed Caddy's error as if it were the result.
     //
-    // Only the outcome is pinned, not the 200: caddyserver/caddy#7267 (milestoned
-    // v2.11.5) moves this failure to a 400 with both parts in one object, and the
+    // Only the outcome is pinned, not the 200: caddyserver/caddy#7267 (released in
+    // v2.11.6) moves this failure to a 400 with both parts in one object, and the
     // tool must report failure, with the error and the warning, on either Caddy.
     it("caddy_load reports a Caddyfile load that failed behind a 200 as a failure, and changes nothing", async () => {
       const known = {

@@ -1215,8 +1215,8 @@ function parseJsonOrUndefined(text: string): unknown {
  *   [..warnings..]{"error":"..."}    2.11.4, the load FAILED behind a 200 (observed live)
  *   {"warnings":[..]}                the load applied, as caddyserver/caddy#7267 writes it
  *
- * #7267 is the upstream fix: open and milestoned v2.11.5 at the time of
- * writing, read from its diff, never run. It moves the failure to a real 400
+ * #7267 is the upstream fix, merged and released in v2.11.6 (the v2.11.5
+ * tag carries it too but never became a GitHub release); this client was written from its diff, not run against it. It moves the failure to a real 400
  * carrying `{"error":"...","warnings":[..]}`, which needs nothing here -- a
  * non-2xx never reaches this function, and sendOnce already returns such a body
  * verbatim, so both parts stay visible. Only its success shape is handled, and

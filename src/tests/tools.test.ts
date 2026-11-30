@@ -307,7 +307,7 @@ describe("caddy-mcp tools", () => {
       // FAILING one removes the directive it names before validation. Reproduced
       // live on v2.11.4 through this server's own api.adapt: after a 400 from
       // `order header before not_a_directive`, a plain Caddyfile using `header`
-      // failed to adapt. Fixed upstream in caddyserver/caddy#7995, unreleased.
+      // failed to adapt. Fixed upstream in caddyserver/caddy#7995, released in v2.11.6.
       const desc = (await getRegistrations()).find((c) => c[0] === "caddy_adapt")?.[1] as string;
       expect(desc).toContain("2.11.4");
       expect(desc).toContain("order");
