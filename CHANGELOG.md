@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor is now 0.22.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. It was re-verified on oam 0.22.0 through the launcher on the built
+  server against a throwaway Caddy v2.11.4:
+  - MCP initialize, `tools/list` (18 tools) and `tools/call` (`caddy_load`,
+    `caddy_list_servers`, `caddy_status`) from a Node host on auto, under
+    `CADDY_MCP_RUNTIME=oam` and under `CADDY_MCP_SANDBOX=1`.
+  - The same from an oam host, both in-process and through the sandboxed pipe
+    handoff.
+  - The sandbox with a snapshot directory: `caddy_revert` save, list and apply,
+    including rehydration in a second process.
+  - The port-scoped, bare, omitted and repeated `--allow-net` grants, and the
+    `--permission` placement.
+  - `oam check .`, and the compiled binary (73.58 MB), including a handshake
+    through it.
+  - The live-Caddy integration suite (39 tests).
+
+  0.21.1 is now below the floor and passed over. Nothing else in the launcher or
+  the server changed. oam 0.22.0 moves its Node parity target to v26.13.1, but
+  it changes nothing this server works around. oam's `node:http` still ignores a
+  request's `signal`, so the unix-socket transport keeps its own deadline timer.
+  oam still sets no undici dispatcher symbol, so the settle wait keeps its fixed
+  fallback. A fetch timeout is still a `TimeoutError`. The CLAUDE.md startup
+  table was not re-measured: the machine was under load during the bump.
+- The Yaw MCP floor is now 1.1.18 (`YAW_MCP_MIN` in
+  `scripts/check-yaw-mcp-floor.mjs`, and the README's "Tested with" line). Yaw MCP
+  1.1.18 still grades with `@yawlabs/mcp-compliance` `^0.20.4`, so that range is
+  unchanged.
+- Upstream Caddy notes: caddyserver/caddy#7995 (the `order` option leaking into
+  later adaptations) and caddyserver/caddy#7267 (`/load` with warnings answering
+  400 instead of a false 200) shipped in Caddy 2.11.6. The `caddy_adapt`
+  description, the README and the code comments now say they shipped in 2.11.6
+  instead of "unreleased" / "milestoned v2.11.5", and the README's `caddy_load`
+  entry names the 2.11.6+ 400 shape. The `<= 2.11.4` caveats stay, because they
+  are still true for those versions.
+- Dev dependencies: `@types/node` ^26.6.11 and `esbuild` ^0.28.2 (also the
+  override).
+
 ## [2.6.4] — 2026-11-23
 
 ### Fixed
