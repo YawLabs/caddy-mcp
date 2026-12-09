@@ -327,6 +327,21 @@ registry_token_accepted() {
   esac
 }
 
+# The mcp-publisher release asset arch: amd64 or arm64. On Windows it comes
+# from the environment, not `uname -m`: Git Bash is an x64 build, and under
+# x64 emulation on an ARM64 machine it reports x86_64 -- and so do
+# PROCESSOR_ARCHITECTURE (AMD64) and PROCESSOR_ARCHITEW6432 (unset), so
+# PROCESSOR_IDENTIFIER ("ARMv8 (64-bit) ...") is read too. Args: os uname-m
+# PROCESSOR_ARCHITEW6432 PROCESSOR_ARCHITECTURE PROCESSOR_IDENTIFIER.
+mcp_publisher_arch() {
+  if [ "$1" = "windows" ]; then
+    case "${3:-}|${4:-}|${5:-}" in
+      ARM64\|* | *\|ARM64\|* | *\|ARMv8* | *\|ARM64*) echo arm64; return ;;
+    esac
+  fi
+  echo "$2" | sed 's/x86_64/amd64/;s/aarch64/arm64/'
+}
+
 # ---- MCP Registry credential (step 7) ----
 # Checked HERE, in pre-flight, so a credential the registry will refuse stops
 # the run before anything ships -- found out at step 7, npm and the GitHub
@@ -879,30 +894,98 @@ step 7 "Publish to MCP Registry"
 if [ ! -f server.json ]; then
   info "No server.json -- not an MCP server, skipping registry publish"
 else
-  # mcp-publisher binary cached at ~/.local/bin. Pinned to "latest" upstream;
-  # if the registry's CLI introduces a breaking change, the next release will
-  # surface it. The OS/arch detection handles Linux, macOS, and Git Bash on
-  # Windows (MINGW/MSYS uname -s starts with "mingw" / "msys").
-  MP="${MCP_PUBLISHER:-$HOME/.local/bin/mcp-publisher}"
-  if ! [ -x "$MP" ]; then
-    info "mcp-publisher not found at $MP -- downloading"
-    mkdir -p "$(dirname "$MP")"
-    OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
-    case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
-    ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-    TMP=$(mktemp -d)
-    curl -sL -o "$TMP/mp.tar.gz" \
-      "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_${OS}_${ARCH}.tar.gz" \
-      || fail "Failed to download mcp-publisher (${OS}/${ARCH})"
-    tar xzf "$TMP/mp.tar.gz" -C "$TMP" || fail "Failed to extract mcp-publisher tarball"
-    if [ -f "$TMP/mcp-publisher.exe" ]; then
-      mv "$TMP/mcp-publisher.exe" "$MP"
-    else
-      mv "$TMP/mcp-publisher" "$MP"
+  # mcp-publisher is PINNED to one release and its tarball is SHA-256 checked
+  # against the hashes below before anything is extracted or run. It used to
+  # be fetched as the newest upstream release with `curl -sL` and run unverified, so a
+  # new upstream CLI (or a swapped asset) reached the release unannounced,
+  # holding the registry token. The hashes are embedded here rather than read
+  # from the release's checksums file, so a tampered or swapped release asset
+  # fails the check instead of being trusted because it came from the same
+  # place as its checksum. Pinned at 1.8.23, the version tailscale-mcp
+  # released with on 2026-12-08 after 1.8.9's device-flow login hung.
+  #
+  # The binary is cached at a path naming the version AND the os/arch, so
+  # bumping the pin, or a fixed arch detection, downloads the right build
+  # instead of silently reusing whatever an older run cached. Beside it,
+  # <binary>.sha256 records the tarball hash it was verified against and the
+  # binary's own hash; a cached binary is reused only when that sidecar names
+  # the pinned tarball hash and the binary still hashes the same. A binary
+  # without a sidecar (hand-copied, or cached by an older script) is replaced
+  # by a fresh, verified download. A platform with no pinned hash fails closed.
+  # MCP_PUBLISHER overrides the path entirely (operator's own binary, no
+  # download, no hash check -- but the version check below still runs, and
+  # only warns).
+  MCP_PUBLISHER_VERSION=1.8.23
+  OS_RAW=$(uname -s | tr '[:upper:]' '[:lower:]')
+  case "$OS_RAW" in mingw*|msys*|cygwin*) OS=windows ;; *) OS="$OS_RAW" ;; esac
+  ARCH=$(mcp_publisher_arch "$OS" "$(uname -m)" "${PROCESSOR_ARCHITEW6432:-}" "${PROCESSOR_ARCHITECTURE:-}" "${PROCESSOR_IDENTIFIER:-}")
+  case "${OS}_${ARCH}" in
+    darwin_amd64)  MP_SHA256=6f322f40c026617fa52d12fc759a180cb39a1b5faa4f6952d214985cb5dbb734 ;;
+    darwin_arm64)  MP_SHA256=8de65360d7f6334132f71418459eed525932f57f664bfaf1b9923b9df35c3a00 ;;
+    linux_amd64)   MP_SHA256=d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c ;;
+    linux_arm64)   MP_SHA256=e51a5525015dafba9ec38a5a2efc624b9a224c0a5f6263332656b6e7ed53edf8 ;;
+    windows_amd64) MP_SHA256=69addf31645af2fb8f2ca488efb5176237441f4b18e36f4fd55f9520a8980bcc ;;
+    windows_arm64) MP_SHA256=fb9ca557dcdcf13936b50f1ad06049c728d26c0682d99ce1ffc186bdcb2bbdd6 ;;
+    *) MP_SHA256="" ;;
+  esac
+  mp_sha256() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | awk '{print $1}'; }
+  if [ -n "${MCP_PUBLISHER:-}" ]; then
+    MP="$MCP_PUBLISHER"
+    [ -x "$MP" ] || fail "MCP_PUBLISHER=$MP is not an executable file"
+  else
+    [ -n "$MP_SHA256" ] || fail "No pinned mcp-publisher checksum for ${OS}/${ARCH} -- set MCP_PUBLISHER to a binary you trust"
+    MP="$HOME/.local/bin/mcp-publisher-v${MCP_PUBLISHER_VERSION}-${OS}_${ARCH}"
+    MP_SIDECAR="${MP}.sha256"
+    if [ -x "$MP" ]; then
+      if [ -f "$MP_SIDECAR" ] \
+        && [ "$(sed -n 's/^tarball=//p' "$MP_SIDECAR")" = "$MP_SHA256" ] \
+        && [ "$(sed -n 's/^binary=//p' "$MP_SIDECAR")" = "$(mp_sha256 "$MP")" ]; then
+        info "mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH}) cached at $MP, hash-verified"
+      else
+        warn "cached $MP has no matching ${MP_SIDECAR##*/} -- replacing it with a fresh, verified download"
+        rm -f "$MP" "$MP_SIDECAR"
+      fi
     fi
-    rm -rf "$TMP"
-    chmod +x "$MP" 2>/dev/null || true
+    if ! [ -x "$MP" ]; then
+      info "mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH}) not cached at $MP -- downloading"
+      mkdir -p "$(dirname "$MP")"
+      MP_TMP=$(mktemp -d)
+      # --fail: an HTTP error must fail here, not save the error page as a tarball.
+      curl -fsSL --retry 2 -o "$MP_TMP/mp.tar.gz" \
+        "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_${OS}_${ARCH}.tar.gz" \
+        || { rm -rf "$MP_TMP"; fail "Failed to download mcp-publisher v${MCP_PUBLISHER_VERSION} (${OS}/${ARCH})"; }
+      MP_GOT_SHA=$(mp_sha256 "$MP_TMP/mp.tar.gz")
+      if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then
+        rm -rf "$MP_TMP"
+        fail "mcp-publisher v${MCP_PUBLISHER_VERSION} tarball SHA-256 is ${MP_GOT_SHA:-unreadable}, expected ${MP_SHA256} -- refusing to install it"
+      fi
+      tar xzf "$MP_TMP/mp.tar.gz" -C "$MP_TMP" || { rm -rf "$MP_TMP"; fail "Failed to extract mcp-publisher tarball"; }
+      if [ -f "$MP_TMP/mcp-publisher.exe" ]; then
+        mv "$MP_TMP/mcp-publisher.exe" "$MP"
+      else
+        mv "$MP_TMP/mcp-publisher" "$MP"
+      fi
+      rm -rf "$MP_TMP"
+      chmod +x "$MP" 2>/dev/null || true
+      # Written only after the tarball hash matched, and last, so a run that
+      # dies mid-install leaves no sidecar and the next run re-downloads.
+      printf 'tarball=%s\nbinary=%s\n' "$MP_SHA256" "$(mp_sha256 "$MP")" > "$MP_SIDECAR"
+    fi
   fi
+  # Cached or fresh, the binary must run and report the pinned version: a
+  # stale or hand-replaced file at the versioned path fails here rather than
+  # publishing with a client the error matching below was not checked against.
+  MP_VERSION_OUT=$("$MP" --version 2>&1) || fail "mcp-publisher at $MP does not execute (--version failed) -- remove it and retry"
+  case "$MP_VERSION_OUT" in
+    *"mcp-publisher ${MCP_PUBLISHER_VERSION} "*) ;;
+    *)
+      if [ -n "${MCP_PUBLISHER:-}" ]; then
+        warn "MCP_PUBLISHER=$MP reports '${MP_VERSION_OUT}', not the pinned ${MCP_PUBLISHER_VERSION} -- using it as asked"
+      else
+        fail "mcp-publisher at $MP reports '${MP_VERSION_OUT}', not ${MCP_PUBLISHER_VERSION} -- remove it and retry"
+      fi
+      ;;
+  esac
 
   # OIDC auth (used by the old release.yml) only works inside Actions; locally
   # we use a classic GitHub PAT (ghp_) via `login github -token <PAT>`. At login the registry
@@ -1004,9 +1087,9 @@ else
     fi
     # The not-found shape counts only when the validator's own "version '<v>'"
     # names this version. A bare version match is not enough: the registry's
-    # publisher after v1.8.1 (registry main) prints "Publishing <name>@<v> to"
-    # before any error, and this script downloads the latest release, so a
-    # missing-package 404 would then buy all the waits.
+    # publisher after v1.8.1 (the pinned 1.8.23 included) prints "Publishing
+    # <name>@<v> to" before any error, so a missing-package 404 would then buy
+    # all the waits.
     if ! { { grep -qE 'not found \(status: *[0-9]+\)' "$MCP_PUBLISH_LOG" && grep -qF "version '${VERSION}'" "$MCP_PUBLISH_LOG"; } \
         || grep -qE 'Likely transient, retry later|failed to fetch package metadata from NPM' "$MCP_PUBLISH_LOG" \
         || [ -n "$MCP_GATEWAY_STATUS" ] \

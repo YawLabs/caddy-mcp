@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,24 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 function readJson(rel: string): Record<string, unknown> {
   return JSON.parse(readFileSync(resolve(repoRoot, rel), "utf-8")) as Record<string, unknown>;
+}
+
+// The text of one top-level shell function in release.sh, from `name() {` to
+// the `}` that closes it in column 0 -- so a test can run the real function in
+// bash instead of pattern-matching its source.
+function shellFunction(source: string, name: string): string {
+  const match = source.match(new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}$`, "m"));
+  if (!match) throw new Error(`release.sh no longer defines ${name}()`);
+  return match[0];
+}
+
+// Run `script` in bash after the named release.sh functions, with `args` as
+// "$@". Returns bash's exit status and trimmed stdout.
+function runShell(source: string, names: string[], script: string, args: string[] = []) {
+  const defs = names.map((name) => shellFunction(source, name)).join("\n");
+  const result = spawnSync("bash", ["-c", `${defs}\n${script}`, "release-test", ...args], { encoding: "utf-8" });
+  if (result.error) throw result.error;
+  return { status: result.status, stdout: (result.stdout ?? "").trim() };
 }
 
 describe("release metadata", () => {
@@ -142,5 +161,77 @@ describe("release.sh MCP Registry calls", () => {
   // environment must not stand in for that.
   it("sets the time limit up itself, whatever the environment carries", () => {
     expect(releaseSh).toMatch(/^MCP_TIMEOUT_READY=""$/m);
+  });
+
+  it("pins mcp-publisher 1.8.23 and verifies its tarball against an embedded hash per platform", () => {
+    expect(releaseSh).toMatch(/^ {2}MCP_PUBLISHER_VERSION=1\.8\.23$/m);
+    expect(releaseSh).not.toContain("releases/latest");
+    expect(releaseSh).toMatch(
+      /"https:\/\/github\.com\/modelcontextprotocol\/registry\/releases\/download\/v\$\{MCP_PUBLISHER_VERSION\}\/mcp-publisher_\$\{OS\}_\$\{ARCH\}\.tar\.gz"/,
+    );
+    // The official v1.8.23 tarball hashes, all six platforms.
+    const hashes = Object.fromEntries(
+      [...releaseSh.matchAll(/^ {4}([a-z]+_[a-z0-9]+)\) +MP_SHA256=([0-9a-f]+) ;;$/gm)].map((m) => [m[1], m[2]]),
+    );
+    expect(hashes).toEqual({
+      darwin_amd64: "6f322f40c026617fa52d12fc759a180cb39a1b5faa4f6952d214985cb5dbb734",
+      darwin_arm64: "8de65360d7f6334132f71418459eed525932f57f664bfaf1b9923b9df35c3a00",
+      linux_amd64: "d338561760933e87af6dfce4673b0b9e76d2bb7b954f8d090a9285a77a2d449c",
+      linux_arm64: "e51a5525015dafba9ec38a5a2efc624b9a224c0a5f6263332656b6e7ed53edf8",
+      windows_amd64: "69addf31645af2fb8f2ca488efb5176237441f4b18e36f4fd55f9520a8980bcc",
+      windows_arm64: "fb9ca557dcdcf13936b50f1ad06049c728d26c0682d99ce1ffc186bdcb2bbdd6",
+    });
+    // An unknown platform fails closed unless MCP_PUBLISHER names a binary.
+    expect(releaseSh).toMatch(/^ {4}\*\) MP_SHA256="" ;;$/m);
+    expect(releaseSh).toMatch(
+      /else\n {4}\[ -n "\$MP_SHA256" \] \|\| fail "No pinned mcp-publisher checksum for \$\{OS\}\/\$\{ARCH\} -- set MCP_PUBLISHER/,
+    );
+    // A mismatch refuses before anything is extracted.
+    const check = releaseSh.indexOf('if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then');
+    expect(check).toBeGreaterThan(0);
+    expect(check).toBeLessThan(releaseSh.indexOf('tar xzf "$MP_TMP/mp.tar.gz"'));
+    expect(releaseSh).toContain("refusing to install it");
+    // Cached or fresh, the binary must report the pinned version.
+    expect(releaseSh).toMatch(/\*"mcp-publisher \$\{MCP_PUBLISHER_VERSION\} "\*\) ;;/);
+  });
+
+  it("reuses a cached mcp-publisher only at an os/arch path with a sidecar naming the pinned hash", () => {
+    expect(releaseSh).toMatch(
+      /MP="\$HOME\/\.local\/bin\/mcp-publisher-v\$\{MCP_PUBLISHER_VERSION\}-\$\{OS\}_\$\{ARCH\}"/,
+    );
+    expect(releaseSh).toMatch(/MP_SIDECAR="\$\{MP\}\.sha256"/);
+    expect(releaseSh).toMatch(/\[ "\$\(sed -n 's\/\^tarball=\/\/p' "\$MP_SIDECAR"\)" = "\$MP_SHA256" \]/);
+    expect(releaseSh).toMatch(/\[ "\$\(sed -n 's\/\^binary=\/\/p' "\$MP_SIDECAR"\)" = "\$\(mp_sha256 "\$MP"\)" \]/);
+    expect(releaseSh).toMatch(
+      /printf 'tarball=%s\\nbinary=%s\\n' "\$MP_SHA256" "\$\(mp_sha256 "\$MP"\)" > "\$MP_SIDECAR"/,
+    );
+    // The sidecar is written only after the tarball hash check.
+    expect(releaseSh.indexOf('if [ "$MP_GOT_SHA" != "$MP_SHA256" ]; then')).toBeLessThan(
+      releaseSh.indexOf('> "$MP_SIDECAR"'),
+    );
+    // Windows arch comes from the environment: x64 Git Bash on ARM64 says x86_64.
+    expect(releaseSh).not.toMatch(/^\s*ARCH=\$\(uname -m/m);
+    expect(releaseSh).toMatch(/ARCH=\$\(mcp_publisher_arch "\$OS" "\$\(uname -m\)" "\$\{PROCESSOR_ARCHITEW6432:-\}"/);
+  });
+
+  // Args: os, uname -m, PROCESSOR_ARCHITEW6432, PROCESSOR_ARCHITECTURE,
+  // PROCESSOR_IDENTIFIER.
+  it.each([
+    [
+      "Git Bash under x64 emulation on ARM64",
+      ["windows", "x86_64", "", "AMD64", "ARMv8 (64-bit) Family 8 Model 1"],
+      "arm64",
+    ],
+    ["native ARM64 Windows", ["windows", "x86_64", "", "ARM64", "ARMv8 (64-bit)"], "arm64"],
+    ["WOW64 on ARM64", ["windows", "i686", "ARM64", "x86", "ARMv8 (64-bit)"], "arm64"],
+    ["x64 Windows", ["windows", "x86_64", "", "AMD64", "Intel64 Family 6 Model 154"], "amd64"],
+    ["linux aarch64", ["linux", "aarch64", "", "", ""], "arm64"],
+    ["linux x86_64", ["linux", "x86_64", "", "", ""], "amd64"],
+    ["darwin arm64", ["darwin", "arm64", "", "", ""], "arm64"],
+    ["darwin x86_64", ["darwin", "x86_64", "", "", ""], "amd64"],
+  ])("mcp_publisher_arch: %s", (_label, args, expected) => {
+    const { status, stdout } = runShell(releaseSh, ["mcp_publisher_arch"], 'mcp_publisher_arch "$@"', args);
+    expect(status).toBe(0);
+    expect(stdout).toBe(expected);
   });
 });
