@@ -320,11 +320,13 @@ fi
 # io.github.<user>/*, and an org namespace gets a 403. So the classic PAT
 # with read:org it is. The registry started refusing gho_ on 2026-12-06
 # (GHSA-gffq-g4jm-4rph, upstream 37538c7 "Tighten GitHub token validation").
+#
+# The whole token must be ghp_ plus letters and digits, not just start with
+# ghp_: a `ghp_*` glob also accepted a bare "ghp_", and a token carrying a
+# trailing CR from a CRLF line in ~/.bash_profile -- both passed pre-flight,
+# then failed at the step 7 login, after npm and the GitHub release shipped.
 registry_token_accepted() {
-  case "$1" in
-    ghp_*) return 0 ;;
-    *) return 1 ;;
-  esac
+  [[ "$1" =~ ^ghp_[A-Za-z0-9]+$ ]]
 }
 
 # The mcp-publisher release asset arch: amd64 or arm64. On Windows it comes
@@ -361,6 +363,9 @@ resolve_registry_auth() {
     fail "MCP_REGISTRY_TOKEN is unset. ${routes}"
   fi
   if ! registry_token_accepted "$MCP_REGISTRY_LOGIN_TOKEN"; then
+    if [[ "$MCP_REGISTRY_LOGIN_TOKEN" == ghp_* ]]; then
+      fail "MCP_REGISTRY_TOKEN starts with ghp_ but is not ghp_ followed only by letters and digits -- empty after the prefix, or carrying whitespace such as a trailing CR from a CRLF line in ~/.bash_profile. ${routes}"
+    fi
     local kind="an unrecognized"
     # Only a short lowercase prefix is ever printed -- never the token itself.
     [[ "$MCP_REGISTRY_LOGIN_TOKEN" =~ ^([a-z]{2,4}|github_pat)_ ]] && kind="a ${BASH_REMATCH[1]}_"

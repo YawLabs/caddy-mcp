@@ -23,10 +23,22 @@ function shellFunction(source: string, name: string): string {
 }
 
 // Run `script` in bash after the named release.sh functions, with `args` as
-// "$@". Returns bash's exit status and trimmed stdout.
-function runShell(source: string, names: string[], script: string, args: string[] = []) {
+// "$@" and `env` added to the environment. Returns bash's exit status and
+// trimmed stdout. A value whose exact bytes matter goes through `env`: on
+// Windows the arguments reach bash through one command line, which Cygwin/MSYS
+// bash re-splits, and a trailing CR does not survive that.
+function runShell(
+  source: string,
+  names: string[],
+  script: string,
+  args: string[] = [],
+  env: Record<string, string> = {},
+) {
   const defs = names.map((name) => shellFunction(source, name)).join("\n");
-  const result = spawnSync("bash", ["-c", `${defs}\n${script}`, "release-test", ...args], { encoding: "utf-8" });
+  const result = spawnSync("bash", ["-c", `${defs}\n${script}`, "release-test", ...args], {
+    encoding: "utf-8",
+    env: { ...process.env, ...env },
+  });
   if (result.error) throw result.error;
   return { status: result.status, stdout: (result.stdout ?? "").trim() };
 }
@@ -141,7 +153,7 @@ describe("release.sh MCP Registry calls", () => {
     expect(releaseSh.indexOf("resolve_registry_auth() {"), "called before it is defined").toBeLessThan(preflight);
     expect(preflight, "resolved after step 1").toBeLessThan(releaseSh.indexOf('step 1 "Test and lint"'));
     expect(releaseSh).toMatch(/if ! registry_token_accepted "\$MCP_REGISTRY_LOGIN_TOKEN"; then/);
-    expect(releaseSh).toMatch(/^ {4}ghp_\*\) return 0 ;;$/m);
+    expect(releaseSh).toMatch(/^ {2}\[\[ "\$1" =~ \^ghp_\[A-Za-z0-9\]\+\$ \]\]$/m);
     // Re-resolved at step 7 (house rule: re-read at each step boundary).
     const step7 = releaseSh.indexOf('step 7 "Publish to MCP Registry"');
     expect(releaseSh.indexOf("\n  resolve_registry_auth\n", step7), "step 7 does not re-resolve").toBeGreaterThan(
@@ -155,6 +167,29 @@ describe("release.sh MCP Registry calls", () => {
     const logins = [...releaseSh.matchAll(/"\$MP" login github[^\n]*/g)].map((m) => m[0]);
     expect(logins.length).toBe(2);
     for (const login of logins) expect(login).toMatch(/login github -token "\$MCP_REGISTRY_LOGIN_TOKEN"/);
+  });
+
+  // The check is behavioural, run in bash: a `ghp_*` glob accepted a bare
+  // "ghp_" and a token with a trailing CR (a CRLF line in ~/.bash_profile),
+  // which passed pre-flight and then failed the login after npm and the
+  // GitHub release had shipped.
+  it.each([
+    ["a real-shaped classic PAT", `ghp_${"A1b2C3d4E5".repeat(3)}xyzzy0`, 0],
+    ["a bare ghp_", "ghp_", 1],
+    ["a classic PAT with a trailing CR", `ghp_${"A1b2C3d4E5".repeat(3)}xyzzy0\r`, 1],
+    ["a classic PAT with a trailing space", `ghp_${"A1b2C3d4E5".repeat(3)}xyzzy0 `, 1],
+    ["a gho_ OAuth token", `gho_${"A1b2C3d4E5".repeat(3)}xyzzy0`, 1],
+    ["a fine-grained github_pat_ token", "github_pat_11AAAAAAA0abcdefghijkl_mnopqrstuvwxyz", 1],
+    ["an empty value", "", 1],
+  ])("registry_token_accepted: %s", (_label, token, expected) => {
+    const { status } = runShell(
+      releaseSh,
+      ["registry_token_accepted"],
+      'registry_token_accepted "$RELEASE_TEST_TOKEN"',
+      [],
+      { RELEASE_TEST_TOKEN: token },
+    );
+    expect(status).toBe(expected);
   });
 
   // The first mcp_bounded call sets the limit up; a flag inherited from the
