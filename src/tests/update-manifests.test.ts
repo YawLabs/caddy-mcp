@@ -256,7 +256,6 @@ describe("stage-release-asset refuses a stale binary", () => {
     );
     const res = spawnSync(process.execPath, [join(root, "scripts", "stage-release-asset.mjs")], {
       encoding: "utf-8",
-      env: { ...process.env, GITHUB_OUTPUT: "" },
       timeout: SLOW,
     });
     return { status: res.status, stderr: res.stderr };

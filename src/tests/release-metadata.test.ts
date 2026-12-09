@@ -126,8 +126,8 @@ describe("release.sh MCP Registry calls", () => {
   // token: mcp_login_fail says so, where a bare fail would blame the token.
   it("fails a first login through mcp_login_fail", () => {
     expect(releaseSh).toMatch(/^mcp_login_fail\(\) \{$/m);
-    expect(releaseSh).toMatch(/mcp_login_fail "mcp-publisher (OIDC )?login failed/);
-    expect(releaseSh).not.toMatch(/\bfail "mcp-publisher (OIDC )?login failed/);
+    expect(releaseSh).toMatch(/mcp_login_fail "mcp-publisher login failed/);
+    expect(releaseSh).not.toMatch(/\bfail "mcp-publisher login failed/);
     // The registry decides the namespace grant at login but refuses only at
     // publish, so a login failure that names a token scope blames something
     // that cannot cause it.
@@ -209,7 +209,7 @@ describe("release.sh MCP Registry calls", () => {
     expect(tagCheck).toMatch(/git ls-remote --tags origin "refs\/tags\/v\$\{VERSION\}"/);
     expect(tagCheck).toMatch(/\[ "\$\(git rev-parse "v\$\{VERSION\}\^\{commit\}"\)" = "\$\(git rev-parse HEAD\)" \]/);
     // Pre-flight runs the check, before step 1.
-    const call = releaseSh.indexOf("\n  assert_up_to_date_with_origin\n");
+    const call = releaseSh.indexOf("\nassert_up_to_date_with_origin\n");
     expect(call).toBeGreaterThan(releaseSh.indexOf("assert_up_to_date_with_origin() {"));
     expect(call).toBeLessThan(releaseSh.indexOf('step 1 "Test and lint"'));
     // Step 4 re-reads both conditions and skips the push.
@@ -217,7 +217,7 @@ describe("release.sh MCP Registry calls", () => {
     const skip = releaseSh
       .slice(step4)
       .search(
-        /if release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin\/main; then\n {4}info "[^"]*nothing to push"/,
+        /if release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin\/main; then\n {2}info "[^"]*nothing to push"/,
       );
     expect(skip).toBeGreaterThan(0);
     expect(step4 + skip).toBeLessThan(releaseSh.indexOf("git push origin main --follow-tags", step4));
@@ -254,6 +254,15 @@ describe("release.sh MCP Registry calls", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // Releases run end-to-end from the workstation; there is no CI mode to hand
+  // a publish off to, and none of its dead branches should come back.
+  it("has no CI mode: no IS_CI, release.yml hand-off, GITHUB_REF_NAME version or --provenance publish", () => {
+    expect(releaseSh).not.toMatch(
+      /IS_CI|release\.yml|GITHUB_REF_NAME|NODE_AUTH_TOKEN|--provenance|gh run (list|watch)/,
+    );
+    expect(releaseSh).not.toMatch(/github actions|oidc/i);
   });
 
   // The first mcp_bounded call sets the limit up; a flag inherited from the
