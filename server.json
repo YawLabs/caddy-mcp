@@ -9,12 +9,12 @@
     "id": "1205520006"
   },
   "websiteUrl": "https://yaw.sh/mcp-servers/caddy-mcp/",
-  "version": "2.6.5",
+  "version": "2.7.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@yawlabs/caddy-mcp",
-      "version": "2.6.5",
+      "version": "2.7.0",
       "transport": {
         "type": "stdio"
       }

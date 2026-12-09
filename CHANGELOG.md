@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.7.0] — 2026-12-08
+
 ### Fixed
 - **A path with an empty segment no longer turns a write into a silent read.**
   `apps//http/...` (or a `caddy_config_by_id` subpath starting with `/`) made
@@ -2015,7 +2017,8 @@ First stable release. API surface is now frozen under semver.
 - stdio transport, MCP tool annotations (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`).
 
-[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.5...HEAD
+[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.5...v2.7.0
 [2.6.5]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.4...v2.6.5
 [2.6.4]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.3...v2.6.4
 [2.6.3]: https://github.com/YawLabs/caddy-mcp/releases/tag/v2.6.3
