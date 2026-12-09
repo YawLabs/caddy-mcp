@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The MCP Registry token no longer shows in the process list.** `release.sh`
+  hands it to `mcp-publisher login github` in the `MCP_GITHUB_TOKEN` environment
+  variable instead of `-token`, on the first login and on every retry refresh.
+
 ## [2.7.0] — 2026-12-08
 
 ### Fixed

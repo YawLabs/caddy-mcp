@@ -164,10 +164,50 @@ describe("release.sh MCP Registry calls", () => {
     expect(releaseSh).not.toMatch(/=\$\(gh auth token/);
     expect(releaseSh).not.toMatch(/MCP_REGISTRY_TOKEN:=/);
     expect(releaseSh).not.toMatch(/^\s*MCP_REGISTRY_TOKEN=/m);
-    // Every login, first and on retry, uses the checked token.
-    const logins = [...releaseSh.matchAll(/"\$MP" login github[^\n]*/g)].map((m) => m[0]);
+    // Every login, first and on retry, uses the checked token -- handed over in
+    // MCP_GITHUB_TOKEN (mcp-publisher reads it when -token is empty), never on
+    // the command line, where it would show in the process list.
+    const logins = [...releaseSh.matchAll(/^[^\n]*"\$MP" login github[^\n]*/gm)].map((m) => m[0]);
     expect(logins.length).toBe(2);
-    for (const login of logins) expect(login).toMatch(/login github -token "\$MCP_REGISTRY_LOGIN_TOKEN"/);
+    for (const login of logins) {
+      expect(login).toMatch(
+        /^\s*MCP_GITHUB_TOKEN="\$MCP_REGISTRY_LOGIN_TOKEN" mcp_bounded "\$MP" login github >\/dev\/null \\$/,
+      );
+      expect(login).not.toMatch(/-token/);
+    }
+    // No executable line or operator hint passes -token (comments may name the flag).
+    const code = releaseSh.split("\n").filter((line) => !line.trimStart().startsWith("#"));
+    expect(code.filter((line) => /login github[^\n]*-token/.test(line))).toEqual([]);
+  });
+
+  // release.sh's own first login line, run against a stub mcp-publisher that
+  // prints its argv and whether the env var reached it: the VAR=value prefix on
+  // the mcp_bounded function call must reach the binary and be dropped after.
+  it("the login line passes MCP_GITHUB_TOKEN through mcp_bounded and drops it after", () => {
+    const loginLine = releaseSh.match(/^\s*([^\n#]*"\$MP" login github[^\n]*?) >\/dev\/null \\$/m)?.[1];
+    if (!loginLine) throw new Error("release.sh has no login line");
+    const dir = mkdtempSync(join(tmpdir(), "mp-stub-"));
+    try {
+      const { status, stdout } = runShell(
+        releaseSh,
+        ["mcp_bounded"],
+        [
+          'MP="$1"',
+          `printf '#!/bin/bash\\necho "argv=$*"\\necho "env=\${MCP_GITHUB_TOKEN:-unset}"\\n' > "$MP"`,
+          'chmod +x "$MP"',
+          "MCP_TIMEOUT_READY=1 MCP_TIMEOUT_BIN=",
+          "unset MCP_GITHUB_TOKEN",
+          "MCP_REGISTRY_LOGIN_TOKEN=ghp_stubtoken123",
+          loginLine,
+          `echo "after=\${MCP_GITHUB_TOKEN:-unset}"`,
+        ].join("\n"),
+        [join(dir, "mcp-publisher").replace(/\\/g, "/")],
+      );
+      expect(status).toBe(0);
+      expect(stdout.split(/\r?\n/)).toEqual(["argv=login github", "env=ghp_stubtoken123", "after=unset"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   // The check is behavioural, run in bash: a `ghp_*` glob accepted a bare
