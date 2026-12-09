@@ -68,6 +68,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `caddy_list_routes` caps long host lists, upstream lists and expressions.
 - `caddy://` resources use the SDK's `registerResource`.
 - `caddy_config_by_id` documents its Caddy 2.8.0 floor for `set` / `delete`.
+- **The oam floor is now 0.23.1** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. It was re-verified on oam 0.23.1 through the launcher on the built
+  server against a throwaway Caddy v2.11.4:
+  - MCP initialize, `tools/list` (18 tools) and `tools/call` (`caddy_load`,
+    `caddy_list_servers`, `caddy_status`) from a Node host on auto, under
+    `CADDY_MCP_RUNTIME=oam` and under `CADDY_MCP_SANDBOX=1`.
+  - The same from an oam host, both in-process and through the sandboxed pipe
+    handoff.
+  - The sandbox with a snapshot directory: `caddy_revert` save, list and apply,
+    including rehydration in a second process.
+  - The port-scoped, bare, omitted and repeated `--allow-net` grants (an IPv6
+    grant matches only bracketed), and the `--permission` placement.
+  - `oam check .`, and the compiled binary (73.63 MB), including a handshake
+    through it.
+  - The live-Caddy integration suite (40 tests).
+
+  0.22.0 and 0.23.0 are now below the floor and passed over. Nothing else in the
+  launcher or the server changed: oam 0.23.0's fetch-pool change (oam #510) only
+  swaps the timer that waits out the 1 ms connection-reuse window for a
+  scheduler yield. oam's `node:http` still ignores a request's `signal`, so the
+  unix-socket transport keeps its own deadline timer. oam still sets no undici
+  dispatcher symbol, so the settle wait keeps its fixed fallback. A fetch timeout
+  is still a `TimeoutError`. The CLAUDE.md startup table was not re-measured.
 
 ### Internal
 - Tests: launcher sandbox, discovery, version-gate and spawn-failure suites run

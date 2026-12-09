@@ -185,7 +185,7 @@ describe.skipIf(needsBuild)("launcher: runtime selection", () => {
     const res = await runLauncher(["--version"], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: MISSING_OAM }));
     expect(res.code).toBe(1);
     expect(res.stdout).toBe("");
-    expect(res.stderr).toContain("no usable oam (0.22.0 or newer) was found");
+    expect(res.stderr).toContain("no usable oam (0.23.1 or newer) was found");
     expect(res.stderr).toContain("does not exist");
     // The remedy names the cause that was seen: a wrong OAM_BIN, not an install.
     expect(res.stderr).toContain("Point OAM_BIN at an existing oam binary, or unset it.");
@@ -202,7 +202,7 @@ describe.skipIf(needsBuild)("launcher: runtime selection", () => {
     // "Once" needs the path that reads sandboxFlags() TWICE -- the plan, then the
     // spawn argv -- which takes a chosen oam. Cross-platform without a bash
     // fake: the preload makes OAM_BIN (the real Node) answer the version probe
-    // as oam 0.22.0, and makes the spawn itself fail, so the launcher falls back
+    // as oam 0.23.1, and makes the spawn itself fail, so the launcher falls back
     // and serves in-process.
     const preload = [
       'import childProcess from "node:child_process";',
@@ -210,7 +210,7 @@ describe.skipIf(needsBuild)("launcher: runtime selection", () => {
       "const realExecFileSync = childProcess.execFileSync;",
       "const realSpawn = childProcess.spawn;",
       "childProcess.execFileSync = function (cmd, args, opts) {",
-      '  if (cmd === process.env.OAM_BIN && args?.[0] === "--version") return "oam 0.22.0\\n";',
+      '  if (cmd === process.env.OAM_BIN && args?.[0] === "--version") return "oam 0.23.1\\n";',
       "  return realExecFileSync.call(this, cmd, args, opts);",
       "};",
       "childProcess.spawn = function (cmd, args, opts) {",
@@ -368,11 +368,11 @@ describe("launcher: runtimePlan()", () => {
     // asking what it was already running on. `auto` and `oam` both have to take
     // the shortcut -- `oam` demands oam, and the host already is one.
     //
-    // 0.22.0 pins the floor as inclusive (it IS the supported release), and
-    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.22.0 as a string, so a
+    // 0.23.1 pins the floor as inclusive (it IS the supported release), and
+    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.23.1 as a string, so a
     // compare over the raw text would treat a newer oam as too old.
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of ["0.22.0", "0.23.0", "0.100.0", "1.0.0", "0.23.0-dev"]) {
+      for (const hostOam of ["0.23.1", "0.24.0", "0.100.0", "1.0.0", "0.24.0-dev"]) {
         expect(runtimePlan({ mode, hostOam, sandbox: false }), `mode=${mode} hostOam=${hostOam}`).toBe("in-process");
       }
     }
@@ -383,7 +383,7 @@ describe("launcher: runtimePlan()", () => {
     // Serving in-process here would silently drop the sandbox the user asked
     // for -- a security downgrade that no other symptom would reveal.
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of [undefined, "0.22.0", "1.0.0", "0.21.1", "0.9.0"]) {
+      for (const hostOam of [undefined, "0.23.1", "1.0.0", "0.23.0", "0.9.0"]) {
         expect(runtimePlan({ mode, hostOam, sandbox: true }), `mode=${mode} hostOam=${hostOam}`).toBe("discover");
       }
     }
@@ -394,10 +394,13 @@ describe("launcher: runtimePlan()", () => {
     // older than 0.9.0 cannot even hand stdio to a child with 'inherit', and
     // anything older than the latest release is not what the server is verified
     // on. "discover" is where it looks for a newer oam, then hands off to Node.
-    // 0.20.x, 0.21.0, 0.21.1, 0.19.x, their -dev builds and 0.18.x were the floor or
-    // above it once; since the move to 0.22.0 they are below it.
+    // 0.23.0, 0.22.0, 0.21.x, 0.20.x, 0.19.x, their -dev builds and 0.18.x were the
+    // floor or above it once; since the move to 0.23.1 they are below it.
     for (const mode of ["auto", "oam"]) {
       for (const hostOam of [
+        "0.23.0",
+        "0.23.0-dev",
+        "0.22.0",
         "0.21.1",
         "0.21.0",
         "0.21.0-dev",
@@ -437,7 +440,7 @@ describe("launcher: runtimePlan()", () => {
     // The sandbox changes nothing here: node mode ignores it entirely.
     for (const sandbox of [false, true]) {
       expect(runtimePlan({ mode: "node", hostOam: undefined, sandbox }), `sandbox=${sandbox}`).toBe("in-process");
-      for (const hostOam of ["0.8.2", "0.22.0", "1.0.0", "dev"]) {
+      for (const hostOam of ["0.8.2", "0.23.1", "1.0.0", "dev"]) {
         expect(runtimePlan({ mode: "node", hostOam, sandbox }), `hostOam=${hostOam} sandbox=${sandbox}`).toBe(
           "handoff-node",
         );
@@ -473,27 +476,27 @@ describe("launcher: pickNewest()", () => {
   const at = (path: string, version: number[] | null): Candidate => ({ path, version });
 
   it("pins the floor to the latest oam release", () => {
-    expect(floor).toEqual([0, 22, 0]);
+    expect(floor).toEqual([0, 23, 1]);
   });
 
   it("takes the newest usable oam, not the first one found", () => {
     // The bug: discovery stopped at the first binary that existed, so an older
     // copy in an earlier location (the installed dir is searched before PATH)
     // hid a newer one later.
-    const chosen = pickNewest([at("installed", [0, 22, 0]), at("path-a", [0, 23, 0]), at("path-b", [0, 22, 9])]);
+    const chosen = pickNewest([at("installed", [0, 23, 1]), at("path-a", [0, 24, 0]), at("path-b", [0, 23, 9])]);
     expect(chosen?.path).toBe("path-a");
   });
 
   it("compares numerically and keeps search order on a tie", () => {
     // Both above the floor, so the compare itself decides: "0.100.0" sorts
-    // before "0.23.0" as text.
-    expect(pickNewest([at("a", [0, 23, 0]), at("b", [0, 100, 0])])?.path).toBe("b");
-    expect(pickNewest([at("first", [0, 22, 0]), at("second", [0, 22, 0])])?.path).toBe("first");
+    // before "0.24.0" as text.
+    expect(pickNewest([at("a", [0, 24, 0]), at("b", [0, 100, 0])])?.path).toBe("b");
+    expect(pickNewest([at("first", [0, 23, 1]), at("second", [0, 23, 1])])?.path).toBe("first");
   });
 
   it("skips binaries below the floor or with no readable version", () => {
-    expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 22, 0])])?.path).toBe("good");
-    expect(pickNewest([at("old", [0, 21, 1]), at("broken", null)])).toBeNull();
+    expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 23, 1])])?.path).toBe("good");
+    expect(pickNewest([at("old", [0, 23, 0]), at("broken", null)])).toBeNull();
     expect(pickNewest([])).toBeNull();
   });
 });
@@ -513,7 +516,7 @@ describe("launcher: pickNewest()", () => {
  * fakes below are not. In-process, `--version` reaches dist/index.js and
  * prints `caddy-mcp <version>` with exit 0. On the discovery path, OAM_BIN is
  * that pinned Node, the preload makes the launcher's `--version` probe of it
- * read "oam 0.22.0" (the real `node --version` has no oam banner and would be
+ * read "oam 0.23.1" (the real `node --version` has no oam banner and would be
  * passed over, see "launcher: a non-oam OAM_BIN"), and the launcher spawns
  * `node [flags] run <entry>` -- which has no `run` subcommand, prints no
  * version and exits non-zero. A usable OAM_BIN is taken before discovery runs,
@@ -547,7 +550,7 @@ function runOnHost(
     'import { syncBuiltinESMExports as poseSync } from "node:module";',
     "const poseReal = poseCp.execFileSync;",
     "poseCp.execFileSync = function (cmd, args, opts) {",
-    `  if (cmd === ${JSON.stringify(process.execPath)} && args?.[0] === "--version") return "oam 0.22.0\\n";`,
+    `  if (cmd === ${JSON.stringify(process.execPath)} && args?.[0] === "--version") return "oam 0.23.1\\n";`,
     "  return poseReal.call(this, cmd, args, opts);",
     "};",
     "poseSync();",
@@ -599,7 +602,7 @@ describe.skipIf(needsBuild)("launcher: on an oam host", () => {
     async () => {
       const envs: Record<string, string>[] = [{}, { CADDY_MCP_RUNTIME: "oam" }];
       for (const extraEnv of envs) {
-        const run = await runOnHost("0.22.0", extraEnv);
+        const run = await runOnHost("0.23.1", extraEnv);
         expect(servedVersion(run), `${JSON.stringify(extraEnv)} -> ${JSON.stringify(run)}`).toBe(true);
         expect(run.stderr).toMatch(IN_PROCESS_MARKER);
       }
@@ -610,7 +613,7 @@ describe.skipIf(needsBuild)("launcher: on an oam host", () => {
   it(
     "still spawns under CADDY_MCP_SANDBOX=1, so --permission is not dropped",
     async () => {
-      const run = await runOnHost("0.22.0", { CADDY_MCP_SANDBOX: "1" });
+      const run = await runOnHost("0.23.1", { CADDY_MCP_SANDBOX: "1" });
       expect(servedVersion(run), `the sandbox must force a spawn, got ${JSON.stringify(run)}`).toBe(false);
       expect(run.code).not.toBe(0);
       expect(run.stderr).toMatch(HANDED_OFF_MARKER);
@@ -624,8 +627,8 @@ describe.skipIf(needsBuild)("launcher: on an oam host", () => {
   it(
     "still discovers when the host oam is below the floor",
     async () => {
-      // 0.21.1: the release just below the floor.
-      const run = await runOnHost("0.21.1");
+      // 0.23.0: the release just below the floor.
+      const run = await runOnHost("0.23.0");
       expect(servedVersion(run), `a below-floor host must not shortcut, got ${JSON.stringify(run)}`).toBe(false);
       expect(run.code).not.toBe(0);
       expect(run.stderr).toMatch(HANDED_OFF_MARKER);
@@ -648,7 +651,7 @@ describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
       const run = await runOnHost("0.9.0", isolated({ OAM_BIN: MISSING_OAM }));
       expect(servedVersion(run), JSON.stringify(run)).toBe(true);
       expect(run.stderr).toMatch(
-        /this process is oam 0\.9\.0, older than 0\.22\.0, and no newer oam was found; running on .*node/,
+        /this process is oam 0\.9\.0, older than 0\.23\.1, and no newer oam was found; running on .*node/,
       );
       // Served by the child, not in the launcher process.
       expect(run.stderr).toMatch(HANDED_OFF_MARKER);
@@ -676,13 +679,13 @@ describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
       // still be a sentence, and must point at Node or the variable.
       const noNode = mkTemp("caddy-mcp-launcher-nopath-");
       const run = await runOnHost(
-        "0.22.0",
+        "0.23.1",
         isolated({ PATH: noNode, CADDY_MCP_RUNTIME: "node", OAM_BIN: MISSING_OAM }),
       );
       expect(run.code, JSON.stringify(run)).toBe(1);
       expect(run.stdout.trim(), "nothing may be served").toBe("");
       expect(run.stderr).toMatch(/^caddy-mcp: CADDY_MCP_RUNTIME=node, but no Node was found on PATH/m);
-      expect(run.stderr).toMatch(/Install Node, or unset CADDY_MCP_RUNTIME to serve on this oam \(0\.22\.0\)/);
+      expect(run.stderr).toMatch(/Install Node, or unset CADDY_MCP_RUNTIME to serve on this oam \(0\.23\.1\)/);
       expect(run.stderr).not.toContain("caddy-mcp: ,");
       expect(run.stderr).not.toContain("self-update");
     },
@@ -699,7 +702,7 @@ describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
       // test spawns it with, because the Node running the LAUNCHER here would
       // refuse it the same way. --no-warnings is a Node flag and must survive.
       const run = await runOnHost(
-        "0.22.0",
+        "0.23.1",
         isolated({ CADDY_MCP_RUNTIME: "node", OAM_BIN: MISSING_OAM }),
         `process.env.NODE_OPTIONS = "--permission --allow-net=localhost:2019 --allow-fs-read=/tmp --no-warnings";`,
       );
@@ -714,7 +717,7 @@ describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
     "hands CADDY_MCP_RUNTIME=node off to Node even on a supported oam host, sandbox or not",
     async () => {
       for (const sandbox of [undefined, "1"]) {
-        const run = await runOnHost("0.22.0", isolated({ CADDY_MCP_RUNTIME: "node", CADDY_MCP_SANDBOX: sandbox }));
+        const run = await runOnHost("0.23.1", isolated({ CADDY_MCP_RUNTIME: "node", CADDY_MCP_SANDBOX: sandbox }));
         expect(servedVersion(run), `sandbox=${sandbox} -> ${JSON.stringify(run)}`).toBe(true);
         expect(run.stderr).toMatch(HANDED_OFF_MARKER);
       }
@@ -729,11 +732,11 @@ describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
       // reason a supported oam host spawns at all, and the host IS a supported
       // oam, so a miss serves on it -- unsandboxed, as the header documents --
       // rather than moving to Node.
-      const run = await runOnHost("0.22.0", isolated({ CADDY_MCP_SANDBOX: "1", OAM_BIN: MISSING_OAM }));
+      const run = await runOnHost("0.23.1", isolated({ CADDY_MCP_SANDBOX: "1", OAM_BIN: MISSING_OAM }));
       expect(servedVersion(run), JSON.stringify(run)).toBe(true);
       expect(run.stderr).toMatch(IN_PROCESS_MARKER);
       expect(run.stderr).toMatch(
-        /^caddy-mcp: OAM_BIN=.*does not exist; serving in this process \(oam 0\.22\.0\) instead\.$/m,
+        /^caddy-mcp: OAM_BIN=.*does not exist; serving in this process \(oam 0\.23\.1\) instead\.$/m,
       );
     },
     TIMEOUT_MS,
@@ -754,12 +757,12 @@ describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
     "refuses a sandbox miss under CADDY_MCP_RUNTIME=oam, even on a supported oam host",
     async () => {
       const run = await runOnHost(
-        "0.22.0",
+        "0.23.1",
         isolated({ CADDY_MCP_SANDBOX: "1", CADDY_MCP_RUNTIME: "oam", OAM_BIN: MISSING_OAM }),
       );
       expect(run.code, JSON.stringify(run)).toBe(1);
       expect(run.stdout).toBe("");
-      expect(run.stderr).toContain("no usable oam (0.22.0 or newer) was found");
+      expect(run.stderr).toContain("no usable oam (0.23.1 or newer) was found");
     },
     TIMEOUT_MS,
   );
@@ -787,7 +790,7 @@ describe.skipIf(needsBuild)("launcher: a non-oam OAM_BIN", () => {
     const res = await runLauncher(["--version"], isolated({ OAM_BIN: process.execPath, CADDY_MCP_RUNTIME: "oam" }));
     expect(res.code).toBe(1);
     expect(res.stdout).toBe("");
-    expect(res.stderr).toContain("no usable oam (0.22.0 or newer) was found");
+    expect(res.stderr).toContain("no usable oam (0.23.1 or newer) was found");
     expect(res.stderr).toContain("Check that it is an executable oam binary for this platform.");
     expect(res.stderr).not.toContain("MODULE_NOT_FOUND");
   }, 30000);
@@ -841,7 +844,7 @@ describe.skipIf(needsBuild)("launcher: failed spawn on an oam host", () => {
       expect(servedVersion(run), `the Node fallback must still serve, got ${JSON.stringify(run)}`).toBe(true);
       expect(run.stderr).toMatch(/^caddy-mcp: failed to launch oam at .*; using Node instead\.$/m);
       expect(run.stderr).toMatch(
-        /this process is oam 0\.9\.0, older than 0\.22\.0, and no newer oam was found; running on /,
+        /this process is oam 0\.9\.0, older than 0\.23\.1, and no newer oam was found; running on /,
       );
       expect(run.stderr).toMatch(HANDED_OFF_MARKER);
     },
@@ -852,13 +855,13 @@ describe.skipIf(needsBuild)("launcher: failed spawn on an oam host", () => {
     "still serves a sandbox request in-process on a supported host",
     async () => {
       const run = await runOnHost(
-        "0.22.0",
+        "0.23.1",
         isolated({ OAM_BIN: process.execPath, CADDY_MCP_SANDBOX: "1" }),
         FAIL_FIRST_SPAWN,
       );
       expect(servedVersion(run), `the in-process fallback must still serve, got ${JSON.stringify(run)}`).toBe(true);
       expect(run.stderr).toMatch(
-        /^caddy-mcp: failed to launch oam at .*; serving in this process \(oam 0\.22\.0\) instead\.$/m,
+        /^caddy-mcp: failed to launch oam at .*; serving in this process \(oam 0\.23\.1\) instead\.$/m,
       );
       expect(run.stderr).toMatch(IN_PROCESS_MARKER);
     },
@@ -903,7 +906,7 @@ describe.skipIf(needsBuild)("launcher: failed spawn on an oam host", () => {
  * spawn that follows hits a path that is gone (ENOENT via 'error').
  *
  * Answering `--version` is MANDATORY for any stand-in: the launcher requires
- * oam's banner at or above OAM_MIN (0.22.0) before it spawns, so a fake that
+ * oam's banner at or above OAM_MIN (0.23.1) before it spawns, so a fake that
  * answers unparseably is passed over and the test measures the Node fallback
  * while appearing to exercise the oam path.
  */
@@ -982,7 +985,7 @@ function spawnedArgv(stderr: string): string[] {
  * signals and run its own shutdown, which the preload's exit-at-spawn cannot
  * model). It answers the mandatory version probe the same way.
  */
-const VERSION_PROBE = ['if [ "$1" = "--version" ]; then echo "oam 0.22.0"; exit 0; fi'];
+const VERSION_PROBE = ['if [ "$1" = "--version" ]; then echo "oam 0.23.1"; exit 0; fi'];
 
 /** Write an executable bash stand-in into a fresh temp dir; returns its path. */
 function writeBashFake(body: string): string {
@@ -1094,7 +1097,7 @@ describe.skipIf(isWin || needsBuild)("launcher: signal handling", () => {
  * quietly does nothing, never as a complaint from the launcher.
  */
 describe.skipIf(needsBuild)("launcher: sandbox grants", () => {
-  const ECHO_ARGV: FakeOam = { banner: "oam 0.22.0\n", label: "echo" };
+  const ECHO_ARGV: FakeOam = { banner: "oam 0.23.1\n", label: "echo" };
 
   /**
    * The argv the launcher handed oam, in order.
@@ -1328,7 +1331,7 @@ describe.skipIf(needsBuild)("launcher: discovery", () => {
     // The bug: the installed location is searched first, and discovery stopped
     // at the first binary that existed, so a stale installed copy hid a newer
     // one on PATH.
-    const env = withInstalledAndPath(fake("0.22.0", "installed"), fake("0.23.0", "path"), {
+    const env = withInstalledAndPath(fake("0.23.1", "installed"), fake("0.24.0", "path"), {
       CADDY_MCP_RUNTIME: "oam",
     });
     const res = await runFaked([], env);
@@ -1341,14 +1344,14 @@ describe.skipIf(needsBuild)("launcher: discovery", () => {
     // OAM_INSTALL_DIR is the installer's target. An oam installed there and never
     // put on PATH used to be invisible to discovery.
     const installDir = mkTemp("caddy-mcp-install-dir-");
-    writeFakeOam(fake("0.22.0", "install-dir"), installDir);
+    writeFakeOam(fake("0.23.1", "install-dir"), installDir);
     const res = await runFaked([], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_INSTALL_DIR: installDir }));
     expect(res.code, res.stderr).toBe(0);
     expect(res.stderr).toContain("CHILD: install-dir");
   }, 30000);
 
   it("keeps the installed copy on a tie", async () => {
-    const env = withInstalledAndPath(fake("0.22.0", "installed"), fake("0.22.0", "path"), {
+    const env = withInstalledAndPath(fake("0.23.1", "installed"), fake("0.23.1", "path"), {
       CADDY_MCP_RUNTIME: "oam",
     });
     const res = await runFaked([], env);
@@ -1358,7 +1361,7 @@ describe.skipIf(needsBuild)("launcher: discovery", () => {
   }, 30000);
 
   it("passes over a below-floor oam, installed or OAM_BIN, and says so", async () => {
-    const env = withInstalledAndPath(fake("0.21.1", "installed"), fake("0.22.0", "path"), {
+    const env = withInstalledAndPath(fake("0.23.0", "installed"), fake("0.23.1", "path"), {
       OAM_BIN: writeFakeOam(fake("0.8.9", "override")),
     });
     const res = await runFaked([], env);
@@ -1367,7 +1370,7 @@ describe.skipIf(needsBuild)("launcher: discovery", () => {
     expect(res.stderr).not.toMatch(/CHILD: (installed|override)/);
     // The OAM_BIN note names the binary that was used instead.
     expect(res.stderr).toMatch(
-      /^caddy-mcp: OAM_BIN=.* is oam 0\.8\.9, older than 0\.22\.0; using .*oam(\.exe)? \(oam 0\.22\.0\)\.$/m,
+      /^caddy-mcp: OAM_BIN=.* is oam 0\.8\.9, older than 0\.23\.1; using .*oam(\.exe)? \(oam 0\.23\.1\)\.$/m,
     );
   }, 30000);
 });
@@ -1407,7 +1410,7 @@ describe.skipIf(needsBuild)("launcher: version gate fallback", () => {
     // Naming the version found is the point of the notice: a silent downgrade is
     // how someone keeps running an oam they meant to update.
     expect(res.stderr).toContain("0.8.9");
-    expect(res.stderr).toContain("older than 0.22.0");
+    expect(res.stderr).toContain("older than 0.23.1");
     expect(res.stderr).toContain("using Node instead");
   }, 30000);
 
@@ -1416,10 +1419,10 @@ describe.skipIf(needsBuild)("launcher: version gate fallback", () => {
     // old" apart from "unreadable" -- they have different remedies.
     const res = await runFaked(["--version"], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: writeFakeOam(TOO_OLD) }));
     expect(res.code).toBe(1);
-    expect(res.stderr).toContain("is oam 0.8.9, older than 0.22.0");
+    expect(res.stderr).toContain("is oam 0.8.9, older than 0.23.1");
     // An outdated oam is fixed in place; sending this user to the website
     // would make them reinstall what `oam self-update` does for them.
-    expect(res.stderr).toContain("Run `oam self-update` to get oam 0.22.0 or newer.");
+    expect(res.stderr).toContain("Run `oam self-update` to get oam 0.23.1 or newer.");
     expect(res.stderr).not.toContain("https://oamjs.org");
   }, 30000);
 
@@ -1431,7 +1434,7 @@ describe.skipIf(needsBuild)("launcher: version gate fallback", () => {
     expect(res.code, res.stderr).toBe(0);
     expect(res.stdout.trim()).toMatch(/^caddy-mcp \d+\.\d+\.\d+/);
     // The other half of the split: this diagnostic must NOT claim a version it
-    // never read, because "older than 0.22.0" would send the operator to
+    // never read, because "older than 0.23.1" would send the operator to
     // self-update a binary that never ran.
     expect(res.stderr).toContain("could not be run, or did not report a version");
     expect(res.stderr).not.toContain("older than");
@@ -1477,7 +1480,7 @@ describe.skipIf(needsBuild)("launcher: spawn failure fallback", () => {
    * is never written: it exists so a spawn that unexpectedly SUCCEEDS is
    * visible as a failed assertion rather than passing for the wrong reason.
    */
-  const VANISHING: FakeOam = { banner: "oam 0.22.0\n", label: "up", vanish: true };
+  const VANISHING: FakeOam = { banner: "oam 0.23.1\n", label: "up", vanish: true };
 
   it("falls back to Node when a version-passing oam cannot be spawned", async () => {
     const res = await runFaked(
