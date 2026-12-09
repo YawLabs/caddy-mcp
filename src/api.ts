@@ -33,6 +33,14 @@ const ADMIN_RESTART_SETTLE_MS = 250;
  */
 const LOAD_TIMEOUT = 55000;
 
+/**
+ * Test-only knobs, mutated only through `__testing` below. The settle cap is
+ * ADMIN_RESTART_SETTLE_MS in production; the retry scale multiplies every
+ * backoff sleep and is 1 in production.
+ */
+let settleCapMs = ADMIN_RESTART_SETTLE_MS;
+let retryDelayScale = 1;
+
 export interface ApiResponse<T = any> {
   ok: boolean;
   status: number;
@@ -65,8 +73,17 @@ export interface ApiResponse<T = any> {
 const etagCache = new Map<string, string>();
 const MAX_ETAG_CACHE = 256;
 
+/**
+ * Least-recently-SET eviction: a Map iterates in insertion order, and
+ * re-setting an existing key keeps its old position, so the key is deleted
+ * first to move a refreshed entry to the end. Without that, a path re-read on
+ * every call (the one an agent is actively editing) kept the position of its
+ * FIRST read and was the next evicted once 256 other paths had been read,
+ * dropping its If-Match while stale siblings survived.
+ */
 function setEtag(path: string, etag: string): void {
-  if (etagCache.size >= MAX_ETAG_CACHE && !etagCache.has(path)) {
+  etagCache.delete(path);
+  if (etagCache.size >= MAX_ETAG_CACHE) {
     const oldest = etagCache.keys().next().value;
     if (oldest !== undefined) etagCache.delete(oldest);
   }
@@ -89,6 +106,23 @@ const GO_WHITESPACE = new Set([
   0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006,
   0x2007, 0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
 ]);
+
+/**
+ * The text between the quotes of an ETag as Caddy wrote it, or undefined when
+ * the header is not wrapped in quotes (caddy.go:173 rejects that shape before
+ * it splits). Shared by isEchoableEtag and idObjectPath.
+ *
+ * The latin1 decode is load-bearing. fetch hands header values back
+ * latin1-decoded -- one character per byte -- and so does node:http, so a
+ * multi-byte UTF-8 character arrives as its bytes; re-decoding them as UTF-8
+ * gives back the path Caddy actually wrote (see isEchoableEtag for what goes
+ * wrong without it).
+ */
+function etagInner(etag: string): string | undefined {
+  const decoded = Buffer.from(etag, "latin1").toString("utf8");
+  if (decoded.length < 2 || !decoded.startsWith('"') || !decoded.endsWith('"')) return undefined;
+  return decoded.slice(1, -1);
+}
 
 /** strings.Fields: split on runs of Go whitespace, dropping empty fields. */
 function goFields(text: string): string[] {
@@ -152,10 +186,9 @@ function goFields(text: string): string[] {
  * Caddy rejects the write), never worse.
  */
 function isEchoableEtag(etag: string): boolean {
-  const decoded = Buffer.from(etag, "latin1").toString("utf8");
   // caddy.go:173 rejects anything not wrapped in quotes before it splits.
-  if (decoded.length < 2 || !decoded.startsWith('"') || !decoded.endsWith('"')) return false;
-  const inner = decoded.slice(1, -1);
+  const inner = etagInner(etag);
+  if (inner === undefined) return false;
   const fields = goFields(inner);
   // Two fields AND a byte-for-byte round trip. The count alone is what Caddy
   // checks, but it passes the trailing-whitespace key above -- rejoining the
@@ -239,8 +272,11 @@ function invalidateRelated(path: string): void {
  * query swallows the path. Left as-is rather than stripped because there is no
  * legitimate base URL that carries one, and the connect message already hides
  * the secret; see the characterization test in api.test.ts.
+ *
+ * Exported so tool messages that NAME the admin URL (tools/config.ts) report
+ * the same resolved value this client actually dials, not the raw env var.
  */
-function getBaseUrl(): string {
+export function getBaseUrl(): string {
   // Trimmed like getUnixSocketPath and getMalformedUnixUrl: a trailing space
   // (an .env line, a quoted shell value) would otherwise sit after the slashes
   // and defeat the strip, and fetch rejects "http://h:2019 /config/" as
@@ -307,7 +343,12 @@ function getAdminOrigin(): string | undefined {
 function getHeaders(contentType?: string, overUnixSocket = false): Record<string, string> {
   const headers: Record<string, string> = {};
   if (contentType) headers["Content-Type"] = contentType;
-  const token = process.env.CADDY_API_TOKEN;
+  // Trimmed like CADDY_ADMIN_URL (getBaseUrl): a trailing newline from an .env
+  // line or a `$(cat token-file)` would otherwise go out inside the header,
+  // where fetch throws on the invalid header value (reported as a transport
+  // failure) or the token simply fails to match. A whitespace-only value is
+  // no token at all.
+  const token = process.env.CADDY_API_TOKEN?.trim();
   if (token) headers.Authorization = `Bearer ${token}`;
   // Over a unix socket, send NO Origin -- the opposite of the TCP case below.
   // Caddy builds no default origin allowlist for a unix/fd admin listener (it
@@ -362,13 +403,16 @@ function normalizePath(path: string): string {
  * Callers that branch on this must SEND the canonical "" rather than the
  * caller's spelling (see caddy_config_delete in tools/config.ts): "//" would be
  * encoded to `/config//`, which Go's ServeMux answers with a redirect to
- * `/config/` instead of dispatching, so the ETag cached under "/config/" is
- * never found and the request goes out with no If-Match; over a unix socket
- * node:http does not follow the redirect at all.
+ * `/config/` instead of dispatching. Neither transport follows that redirect
+ * (see sendViaFetch), so the request fails with the 301 -- and the ETag cached
+ * under "/config/" would not have matched the `/config//` key anyway.
  */
 export function isRootConfigPath(path: string): boolean {
-  return /^\/*(\.\.\.\/*)?$/.test(normalizePath(path));
+  return ROOT_SPELLING_RE.test(normalizePath(path));
 }
+
+/** A normalized path that is only slashes, optionally around one "..." segment: see isRootConfigPath. */
+const ROOT_SPELLING_RE = /^\/*(\.\.\.\/*)?$/;
 
 /**
  * Percent-encode a path one SEGMENT at a time.
@@ -415,6 +459,22 @@ function encodePathSegments(path: string): string {
  * verbatim, Go's ServeMux answers with a redirect, and the request fails. Either
  * way the segment is a silent parent reference, so it is refused up front.
  * "..." is deliberately NOT matched: see isRootConfigPath above.
+ *
+ * An EMPTY segment with a real segment after it -- `apps//http`, a leading
+ * "/" left after normalizePath (`//apps`), or a subpath that starts with "/"
+ * so idPath builds `/id/r1//handle` -- is refused for the same reason. Go's
+ * ServeMux cleans the request path before routing and answers any path that
+ * changes under cleaning with a 301 to the cleaned one, and fetch follows a
+ * 301 on a POST as a bodiless GET: `POST /config/apps//routes` came back 200
+ * with the CURRENT routes, reported as a successful append that never
+ * happened. sendViaFetch no longer follows redirects at all (see there); this
+ * refuses the spelling before it can be sent.
+ *
+ * Trailing slashes and the root spellings isRootConfigPath accepts ("//",
+ * "/...", ".../") are let through unchanged: Caddy trims trailing slashes
+ * before it walks a path, and tools send the canonical "" for the root. A
+ * doubled trailing slash still draws ServeMux's 301, which now comes back as
+ * a loud failure instead of being followed.
  */
 function rejectTraversal(path: string): ApiResponse | null {
   if (/(^|\/)\.\.?(\/|$)/.test(path)) {
@@ -422,6 +482,15 @@ function rejectTraversal(path: string): ApiResponse | null {
       ok: false,
       status: 0,
       error: `Invalid path "${path}": '.' and '..' segments are not allowed`,
+    };
+  }
+  if (!ROOT_SPELLING_RE.test(path) && path.replace(/\/+$/, "").split("/").includes("")) {
+    return {
+      ok: false,
+      status: 0,
+      error:
+        `Invalid path "${path}": empty segments ('//', or a leading '/') are not allowed -- ` +
+        `Caddy's admin server would redirect the request instead of handling it`,
     };
   }
   return null;
@@ -452,8 +521,8 @@ function sleep(ms: number): Promise<void> {
  * request before touching the config or restored the old one before answering
  * (changeConfig, caddy.go:247-264), so the change did not land and a replay
  * gets the same answer. Every replay cost an ERROR line in Caddy's log
- * (handleError logs each one), fired without the settle wait because that is
- * gated on success; what else it cost depends on where Caddy refused it:
+ * (handleError logs each one) plus a settle wait (sendOnce settles after any
+ * answered config change); what else it cost depends on where Caddy refused it:
  *   - `invalid traversal path`, `array index out of bounds` and `decoding
  *     request body` come out of unsyncedConfigAccess, which changeConfig runs
  *     and returns from (caddy.go:205-207) before any load starts, and so does a
@@ -565,8 +634,9 @@ const BARE_ID_RE = /^\/id\/[^/]+(\/+\.\.\.)?\/*$/;
  *     whichever endpoint started it;
  *   - the retry policy (shouldRetry): a deadline that fires on one of these says
  *     nothing about whether the change applied, and a replay cannot overtake it;
- *   - the settle wait (settleAdminRestart): a successful one restarts Caddy's
- *     admin endpoint.
+ *   - the settle wait (settleAdminRestart): an answered one may have restarted
+ *     Caddy's admin endpoint -- every success does, and so does a load that
+ *     failed while provisioning.
  */
 function isConfigChange(method: string, path: string): boolean {
   if (method === "GET") return false;
@@ -637,10 +707,16 @@ function isConfigChange(method: string, path: string): boolean {
  *    proxy during a large config push.
  *  - `/adapt` is a pure transformation (Caddyfile/etc -> JSON) with no
  *    side effects.
- *  - `/stop` is destructive but a second call against an already-stopped
- *    server is a no-op (it just yields ECONNREFUSED), so retry is benign.
+ *  - `/stop` is NOT replayed. It used to be, on the reasoning that a second
+ *    call against an already-stopped server is a no-op -- but the no-op is an
+ *    ECONNREFUSED, and the replay's answer is what the caller sees: a stop
+ *    whose response was lost (Caddy exits right after answering) or that a
+ *    proxy answered 502 for was retried, refused because it HAD worked, and
+ *    reported as "Cannot connect -- is Caddy running?". A refused FIRST
+ *    attempt still retries (shouldRetry rule 2): nothing reached Caddy then.
  */
 function isRetryableMethod(method: string, path: string): boolean {
+  if (path === "/stop") return false;
   // Trailing slashes and a trailing `...` are tolerated in both patterns for the
   // same reason: Caddy strips them before it decides what the path means (see
   // ARRAY_INDEX_TAIL_RE).
@@ -657,6 +733,11 @@ interface Attempt<T> {
   refused: boolean;
   /** This client's own deadline fired before any response arrived. */
   timedOut: boolean;
+  /**
+   * The answer was a redirect (see sendViaFetch): an answer, never a transport
+   * failure, even from a runtime that reports a manual redirect as status 0.
+   */
+  redirected: boolean;
 }
 
 /**
@@ -664,7 +745,7 @@ interface Attempt<T> {
  * order, each answering a different question:
  *
  *  1. Could a second send come out differently at all? (isTransientFailure)
- *     No for every 4xx and for Caddy's own 500s -- stop.
+ *     No for every 4xx, for Caddy's own 500s, and for a redirect -- stop.
  *
  *  2. Did the request provably never reach Caddy? A refused connection is
  *     retried for EVERY method, including the POST, array-index PUT and
@@ -696,8 +777,9 @@ interface Attempt<T> {
  *     like the rest, although a replay of an identical `/load` is answered 200
  *     without reloading once it gets the lock: the replay could as easily land
  *     behind ANOTHER reloader's load and put this body back over it. A
- *     deadline on anything else -- a GET, `/adapt`, `/stop` -- may still
- *     retry: nothing is left half-applied behind it.
+ *     deadline on anything else -- a GET, `/adapt` -- may still retry:
+ *     nothing is left half-applied behind it. (`/stop` is not replayed
+ *     either, by rule 4.)
  *
  *  4. Otherwise: is a replay idempotent for this method and path?
  *     (isRetryableMethod)
@@ -705,7 +787,7 @@ interface Attempt<T> {
  * Same CADDY_MAX_RETRIES budget and backoff whichever rule lets a retry through.
  */
 function shouldRetry(method: string, path: string, attempt: Attempt<unknown>): boolean {
-  if (!isTransientFailure(attempt.res)) return false;
+  if (attempt.redirected || !isTransientFailure(attempt.res)) return false;
   if (attempt.refused) return true;
   if (attempt.timedOut && isConfigChange(method, path)) return false;
   return isRetryableMethod(method, path);
@@ -790,7 +872,7 @@ async function caddyRequest<T = any>(
   while (retries < maxRetries && shouldRetry(method, path, attempt)) {
     retries++;
     const backoff = Math.min(RETRY_BASE_MS * 2 ** (retries - 1), RETRY_MAX_DELAY_MS);
-    const delay = backoff + Math.random() * RETRY_MAX_JITTER_MS;
+    const delay = (backoff + Math.random() * RETRY_MAX_JITTER_MS) * retryDelayScale;
     await sleep(delay);
     attempt = await attemptRequest<T>(method, path, body, contentType, rawStringBody);
   }
@@ -808,20 +890,73 @@ async function caddyRequest<T = any>(
  * request was never written; that is what makes it safe to replay any method.
  */
 function isConnectionRefused(err: unknown): boolean {
+  return causeChain(err).some(
+    (e) =>
+      e.code === "ECONNREFUSED" ||
+      (Array.isArray(e.errors) &&
+        e.errors.length > 0 &&
+        e.errors.every((inner) => (inner as ErrorLike | null)?.code === "ECONNREFUSED")),
+  );
+}
+
+/** The fields the classifiers below read off an error, all optional and untrusted. */
+interface ErrorLike {
+  name?: unknown;
+  message?: unknown;
+  code?: unknown;
+  errors?: unknown;
+  cause?: unknown;
+}
+
+/**
+ * `err` and its `cause`s, outermost first, at most 5 deep and stopping at the
+ * first non-object. The one walker behind isConnectionRefused, isTimeoutError,
+ * isHeadersTimeout and describeCause: fetch wraps the socket error one level
+ * down (TypeError "fetch failed" -> cause), node:http wraps a signal abort in
+ * an AbortError, and the cap keeps a cyclic chain from looping.
+ */
+function causeChain(err: unknown): ErrorLike[] {
+  const chain: ErrorLike[] = [];
   let current: unknown = err;
   for (let depth = 0; depth < 5 && current !== null && typeof current === "object"; depth++) {
-    const e = current as { code?: unknown; errors?: unknown; cause?: unknown };
-    if (e.code === "ECONNREFUSED") return true;
-    if (
-      Array.isArray(e.errors) &&
-      e.errors.length > 0 &&
-      e.errors.every((inner) => (inner as { code?: unknown } | null)?.code === "ECONNREFUSED")
-    ) {
-      return true;
-    }
-    current = e.cause;
+    chain.push(current as ErrorLike);
+    current = (current as ErrorLike).cause;
   }
-  return false;
+  return chain;
+}
+
+/**
+ * The underlying reason for a transport failure, for the "Cannot connect"
+ * message: the first error in the chain that carries a `code` (ECONNREFUSED,
+ * ECONNRESET, ENOTFOUND, a TLS code like DEPTH_ZERO_SELF_SIGNED_CERT), shown
+ * as its message with the code prefixed when the message does not already
+ * name it; an AggregateError (a dual-stack name refused on every address)
+ * contributes each inner error. With no code anywhere, the innermost message
+ * below the top -- fetch's own "fetch failed" says nothing. Undefined when
+ * there is nothing beyond the top-level message to add.
+ */
+function describeCause(err: unknown): string | undefined {
+  const describeOne = (e: ErrorLike): string | undefined => {
+    const message = typeof e.message === "string" ? e.message : "";
+    const code = typeof e.code === "string" ? e.code : "";
+    if (code) return message.includes(code) ? message : message ? `${code}: ${message}` : code;
+    return message || undefined;
+  };
+  const chain = causeChain(err);
+  for (const e of chain) {
+    if (Array.isArray(e.errors) && e.errors.length > 0) {
+      const inner = [
+        ...new Set(e.errors.map((x) => (x && typeof x === "object" ? describeOne(x as ErrorLike) : undefined))),
+      ].filter((x): x is string => Boolean(x));
+      if (inner.length > 0) return inner.join("; ");
+    }
+    if (typeof e.code === "string" && e.code) return describeOne(e);
+  }
+  for (let i = chain.length - 1; i > 0; i--) {
+    const described = describeOne(chain[i] as ErrorLike);
+    if (described) return described;
+  }
+  return undefined;
 }
 
 /**
@@ -850,13 +985,7 @@ function isConnectionRefused(err: unknown): boolean {
  * deadline firing on a request that was sent, so it is just as ambiguous.
  */
 function isTimeoutError(err: unknown): boolean {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && current !== null && typeof current === "object"; depth++) {
-    const e = current as { name?: unknown; cause?: unknown };
-    if (e.name === "TimeoutError" || e.name === "AbortError") return true;
-    current = e.cause;
-  }
-  return isHeadersTimeout(err);
+  return causeChain(err).some((e) => e.name === "TimeoutError" || e.name === "AbortError") || isHeadersTimeout(err);
 }
 
 /**
@@ -869,13 +998,7 @@ function isTimeoutError(err: unknown): boolean {
  * it as "Cannot connect" let shouldRetry replay the change.
  */
 function isHeadersTimeout(err: unknown): boolean {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && current !== null && typeof current === "object"; depth++) {
-    const e = current as { code?: unknown; cause?: unknown };
-    if (e.code === "UND_ERR_HEADERS_TIMEOUT") return true;
-    current = e.cause;
-  }
-  return false;
+  return causeChain(err).some((e) => e.code === "UND_ERR_HEADERS_TIMEOUT");
 }
 
 /** The transport-agnostic shape both send paths reduce to. */
@@ -884,6 +1007,17 @@ interface RawResponse {
   status: number;
   text: string;
   etag?: string;
+  /**
+   * The answer was a redirect, which neither transport follows (see
+   * sendViaFetch). Carried as a flag rather than read off `status` because a
+   * runtime that filters a manual redirect the browser way reports status 0.
+   */
+  redirect?: { location?: string };
+}
+
+/** A 3xx status: the redirect range neither transport follows. */
+function isRedirectStatus(status: number): boolean {
+  return status >= 300 && status < 400;
 }
 
 /**
@@ -949,6 +1083,9 @@ function sendViaUnixSocket(
           status,
           text: Buffer.concat(chunks).toString("utf8"),
           etag: typeof etag === "string" ? etag : undefined,
+          // node:http never follows a redirect; flagged so sendOnce reports it
+          // the same way on both transports.
+          redirect: isRedirectStatus(status) ? { location: res.headers.location } : undefined,
         });
       });
     });
@@ -969,6 +1106,18 @@ function sendViaUnixSocket(
  * one. That pooling is load-bearing -- see settleAdminRestart for the restart
  * race it interacts with, and why the obvious alternative (`Connection: close`
  * on every request) was measured and rejected.
+ *
+ * `redirect: "manual"`: no admin request is ever redirected. The admin API
+ * itself never redirects on purpose; the redirect that does happen is Go's
+ * ServeMux answering a path that is not in clean form (`//`, a "." segment)
+ * with a 301 to the cleaned path, and fetch follows a 301 on a POST by
+ * re-sending it as a bodiless GET. A `POST /config/apps//routes` then came
+ * back 200 with the current routes -- an append reported as a success that
+ * never happened. With "manual" the 3xx comes back as-is and sendOnce reports
+ * it as a failure (rejectTraversal also refuses the interior empty segment
+ * before it is sent). Not "error": that rejects with the same TypeError
+ * "fetch failed" as a dead socket, which would read as "Cannot connect" and be
+ * retried.
  */
 async function sendViaFetch(
   url: string,
@@ -977,17 +1126,19 @@ async function sendViaFetch(
   body: string | undefined,
   timeoutMs: number,
 ): Promise<RawResponse> {
-  const pending = fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
+  const pending = fetch(url, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
   // Node creates the global dispatcher synchronously inside the first fetch()
   // call, so hooking here -- after the call, before the await -- still sees the
   // `connect` event for the very first socket.
   hookGlobalDispatcher();
   const res = await pending;
+  const redirected = res.type === "opaqueredirect" || isRedirectStatus(res.status);
   return {
     ok: res.ok,
     status: res.status,
     text: await res.text(),
     etag: res.headers.get("ETag") || undefined,
+    redirect: redirected ? { location: res.headers.get("Location") ?? undefined } : undefined,
   };
 }
 
@@ -1056,7 +1207,7 @@ function originOf(origin: unknown): string | undefined {
 }
 
 /**
- * After a successful config change over TCP: wait until fetch holds no
+ * After an answered config change over TCP: wait until fetch holds no
  * keep-alive socket to the admin origin, so the caller's NEXT request opens a
  * fresh connection instead of reusing one Caddy is about to close.
  *
@@ -1117,11 +1268,11 @@ function settleAdminRestart(origin: string | undefined): Promise<void> {
   if (!origin) return Promise.resolve();
   if (!dispatcherHooked) {
     if (process.versions.oam === undefined) return Promise.resolve();
-    return new Promise((resolve) => setTimeout(resolve, ADMIN_RESTART_SETTLE_MS));
+    return new Promise((resolve) => setTimeout(resolve, settleCapMs));
   }
   if ((liveSockets.get(origin) ?? 0) === 0) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(done, ADMIN_RESTART_SETTLE_MS);
+    const timer = setTimeout(done, settleCapMs);
     function check() {
       if ((liveSockets.get(origin as string) ?? 0) === 0) done();
     }
@@ -1259,13 +1410,13 @@ async function attemptRequest<T = any>(
   contentType?: string,
   rawStringBody = false,
 ): Promise<Attempt<T>> {
-  const transport = { refused: false, timedOut: false };
+  const transport = { refused: false, timedOut: false, redirected: false };
   const res = await sendOnce<T>(transport, method, path, body, contentType, rawStringBody);
-  return { res, refused: transport.refused, timedOut: transport.timedOut };
+  return { res, ...transport };
 }
 
 async function sendOnce<T = any>(
-  transport: { refused: boolean; timedOut: boolean },
+  transport: { refused: boolean; timedOut: boolean; redirected: boolean },
   method: string,
   path: string,
   body?: unknown,
@@ -1306,7 +1457,7 @@ async function sendOnce<T = any>(
     // `/load` can answer 200 for a load that FAILED: see readLoadBody. Decided
     // here, ahead of everything below that keys on `res.ok`, so this failure is
     // handled exactly as the 400 Caddy sends for the same failure when no
-    // warnings got in the way: returned as-is with no settle wait, and -- since
+    // warnings got in the way: returned as-is after the same settle wait, and -- since
     // loadConfig and caddy_load key on the `ok` returned here -- no ETag cache
     // clear and no pre-load snapshot. Never retried either: isTransientFailure
     // wants status 0 or a gateway status, and this is neither.
@@ -1317,6 +1468,36 @@ async function sendOnce<T = any>(
     // the hint explains the 200, which has one mechanism, and names no cause for
     // the load failure itself -- that is whatever Caddy's text says.
     const loadBody = path === "/load" && res.ok ? readLoadBody(res.text) : undefined;
+    // Caddy may now be restarting its admin endpoint; hold the result until the
+    // pooled sockets it will close are gone, so the caller's next request
+    // cannot be written to one of them. Over a unix socket every request has
+    // its own connection (agent: false), so there is nothing to wait for.
+    //
+    // After ANY answered config change, not only a 2xx. A load that fails while
+    // provisioning the apps has already replaced the admin server
+    // (provisionContext, caddy.go:565 at v2.11.4) before Caddy answers 400 or
+    // 500 -- and so has a /load that failed behind a 200 (readLoadBody) -- so
+    // the sockets are just as doomed as after a success. A rejection that
+    // restarted nothing (a 412, a 404 key) keeps its socket open and costs the
+    // settle cap once; that is the price of not guessing which failures
+    // restarted. Not after a redirect: that is ServeMux answering before any
+    // admin handler ran.
+    if (!socketPath && !res.redirect && isConfigChange(method, path)) await settleAdminRestart(getAdminOrigin());
+    if (res.redirect) {
+      transport.redirected = true;
+      const to = res.redirect.location ? ` to "${res.redirect.location}"` : "";
+      return {
+        ok: false,
+        status: res.status,
+        error:
+          `Caddy answered HTTP ${res.status} with a redirect${to} for ${method} ${path}; caddy-mcp does not follow ` +
+          `admin API redirects, because fetch re-sends a redirected POST as a bodiless GET and would report the ` +
+          `current value as a successful write. This request changed nothing. Caddy's admin server redirects ` +
+          `a path that is not in clean form (an empty '//' segment or a '.' segment) -- send the path without ` +
+          `them; a proxy in front of the admin API may redirect too (http to https, say) -- point ` +
+          `CADDY_ADMIN_URL at the URL it redirects to.`,
+      };
+    }
     if (loadBody?.errorText !== undefined) {
       return {
         ok: false,
@@ -1330,11 +1511,6 @@ async function sendOnce<T = any>(
         warnings: loadBody.warnings,
       };
     }
-    // Caddy is now restarting its admin endpoint; hold the result until the
-    // pooled sockets it will close are gone, so the caller's next request
-    // cannot be written to one of them. Over a unix socket every request has
-    // its own connection (agent: false), so there is nothing to wait for.
-    if (!socketPath && res.ok && isConfigChange(method, path)) await settleAdminRestart(getAdminOrigin());
     const text = res.text;
 
     // Capture ETag from config GET responses -- but only one Caddy can read
@@ -1451,10 +1627,15 @@ async function sendOnce<T = any>(
           // front (getNonHttpBaseUrl), so this shows the raw value at worst.
         }
       }
+      // The cause rides along: "fetch failed" covers a refused port, a reset, a
+      // DNS miss and a TLS rejection alike, and "is Caddy running?" is the wrong
+      // question for three of those. Kept as a suffix so the message still
+      // starts the way callers and operators match on.
+      const cause = describeCause(err);
       return {
         ok: false,
         status: 0,
-        error: `Cannot connect to Caddy admin API at ${target} — is Caddy running?`,
+        error: `Cannot connect to Caddy admin API at ${target} — is Caddy running?${cause ? ` (cause: ${cause})` : ""}`,
       };
     }
     // By name first (isTimeoutError explains why the text is not enough); the
@@ -1669,9 +1850,8 @@ function idPath(id: string, subpath: string): string {
  */
 export function idObjectPath(etag: string | undefined): string | undefined {
   if (!etag) return undefined;
-  const decoded = Buffer.from(etag, "latin1").toString("utf8");
-  if (decoded.length < 2 || !decoded.startsWith('"') || !decoded.endsWith('"')) return undefined;
-  const inner = decoded.slice(1, -1);
+  const inner = etagInner(etag);
+  if (inner === undefined) return undefined;
   const cut = inner.lastIndexOf(" ");
   if (cut <= 0) return undefined;
   const path = inner.slice(0, cut);
@@ -1713,3 +1893,28 @@ export function configByIdDelete<T = any>(id: string, subpath = ""): Promise<Api
 export function getMetrics(): Promise<ApiResponse> {
   return caddyRequest("GET", "/metrics");
 }
+
+/**
+ * Test-only hooks. Not part of the server's surface: nothing in src/ outside
+ * the tests calls these, and production never changes the defaults.
+ *
+ * - resetEtagCache: the ETag cache is module state, so without a reset the
+ *   suite's isolation rested on every test choosing a unique config path.
+ * - setRetryDelayScale: multiplies every retry backoff sleep (1 in
+ *   production); 0 keeps the retry ORDER and COUNT under test without the
+ *   real 100 ms .. 2 s sleeps.
+ * - setSettleCapMs: the cap settleAdminRestart waits out when no socket close
+ *   is coming; undefined restores ADMIN_RESTART_SETTLE_MS. Raised in the
+ *   timing tests so "waited the cap" and "did not wait" sit far apart.
+ */
+export const __testing = {
+  resetEtagCache(): void {
+    etagCache.clear();
+  },
+  setRetryDelayScale(scale: number): void {
+    retryDelayScale = scale;
+  },
+  setSettleCapMs(ms?: number): void {
+    settleCapMs = ms ?? ADMIN_RESTART_SETTLE_MS;
+  },
+};

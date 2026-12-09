@@ -15,7 +15,7 @@ const WARNING_KEYS = new Set(["file", "line", "directive", "message"]);
  * never seen -- is printed as its JSON, so a warning shape a later Caddy adds to
  * is shown whole instead of being trimmed down to the parts recognized here.
  */
-function formatWarning(w: unknown): string {
+export function formatWarning(w: unknown): string {
   const asJson = () => `  - ${JSON.stringify(w)}`;
   if (w === null || typeof w !== "object" || Array.isArray(w)) return asJson();
   const obj = w as Record<string, unknown>;
@@ -38,6 +38,18 @@ function formatWarnings(warnings: unknown[] | undefined): string {
 }
 
 /**
+ * The text of a failed response, without the "Error: " prefix. `error` is
+ * optional on ApiResponse, and only the failure paths api.ts builds itself are
+ * guaranteed to fill it -- so interpolating it bare renders the literal string
+ * "undefined". Falling back to the status code at least says what the server
+ * answered. Shared by formatResult, the resources and the tools' own error
+ * texts so the fallback lives in one place.
+ */
+export function errorMessage(res: ApiResponse): string {
+  return res.error || `HTTP ${res.status}`;
+}
+
+/**
  * Convert an API response to MCP tool result format.
  *
  * `warnings` are appended to the SAME text item as the result, on a success and
@@ -52,7 +64,7 @@ export function formatResult(res: ApiResponse) {
   if (!res.ok) {
     return {
       isError: true,
-      content: [{ type: "text" as const, text: `Error: ${res.error || `HTTP ${res.status}`}${warnings}` }],
+      content: [{ type: "text" as const, text: `Error: ${errorMessage(res)}${warnings}` }],
     };
   }
   const raw =

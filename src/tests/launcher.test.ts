@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
+import { DIST_CLI, REPO_ROOT, repoBuiltCliSkipReason } from "./helpers/built-cli.js";
 
 /**
  * Tests for bin/caddy-mcp.mjs -- the published `caddy-mcp` entry point.
@@ -19,14 +19,45 @@ import { describe, expect, it } from "vitest";
  * `OAM_BIN` is the seam that makes this testable without installing oam: the
  * launcher uses the override, before any discovery, once it answers
  * `--version` with oam's own banner (`oam x.y.z`) at or above the floor, so a
- * shell script can stand in for the runtime and behave however a case needs.
+ * stand-in can play the runtime and behave however a case needs. Most cases
+ * use a data file the `--import` preload interprets (see FAKE_OAM_PRELOAD), so
+ * they run on Windows too; only the signal cases still need a bash script.
  */
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const LAUNCHER = join(REPO_ROOT, "bin", "caddy-mcp.mjs");
-const DIST_CLI = join(REPO_ROOT, "dist", "index.js");
 const MISSING_OAM = join(REPO_ROOT, "does-not-exist-oam-binary");
 
 const isWin = process.platform === "win32";
+
+/**
+ * Every temp dir this file makes, removed in afterAll -- the suite used to
+ * leave a handful of `caddy-mcp-launcher-*` / `caddy-mcp-fake-*` dirs in
+ * %TEMP% on every run. Same shape as runtime.test.ts.
+ */
+const tempDirs: string[] = [];
+function mkTemp(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(d);
+  return d;
+}
+afterAll(() => {
+  for (const d of tempDirs) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // A leftover temp dir is not a test failure.
+    }
+  }
+});
+
+/**
+ * Why the cases that run the launcher for real cannot run, or undefined. The
+ * launcher's node path imports dist/index.js, so they need a build -- and, as
+ * in server.test.ts, one no older than src/: against a stale dist they would
+ * exercise old server code. Shared helper, so the two suites gate alike.
+ */
+const BUILT_CLI_SKIP = repoBuiltCliSkipReason();
+if (BUILT_CLI_SKIP) console.warn(`[launcher.test] skipping the built-CLI tests: ${BUILT_CLI_SKIP}`);
+const needsBuild = BUILT_CLI_SKIP !== undefined;
 
 interface RunResult {
   code: number | null;
@@ -102,10 +133,11 @@ function runLauncher(
  * empty, and PATH holds only the directory of the Node running this test. Keeps
  * a real oam on the developer's box out of reach -- discovery now asks every
  * binary it can see, so an OAM_BIN that is passed over no longer shields a case
- * from one. The launcher's own variables are cleared too; `extra` wins.
+ * from one. The launcher's own variables are cleared too, and so is
+ * CADDY_ADMIN_URL, which sandboxFlags() reads; `extra` wins.
  */
 function isolated(extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
-  const empty = mkdtempSync(join(tmpdir(), "caddy-mcp-launcher-home-"));
+  const empty = mkTemp("caddy-mcp-launcher-home-");
   return {
     PATH: dirname(process.execPath),
     HOME: empty,
@@ -114,13 +146,12 @@ function isolated(extra: Record<string, string | undefined> = {}): Record<string
     OAM_BIN: undefined,
     CADDY_MCP_RUNTIME: undefined,
     CADDY_MCP_SANDBOX: undefined,
+    CADDY_ADMIN_URL: undefined,
     ...extra,
   };
 }
 
-// The launcher's node path imports dist/index.js, so it needs a build. Mirrors
-// the gating the other suites use for the built CLI.
-describe.skipIf(!existsSync(DIST_CLI))("launcher: runtime selection", () => {
+describe.skipIf(needsBuild)("launcher: runtime selection", () => {
   it("CADDY_MCP_RUNTIME=node runs the server in-process and reports the version", async () => {
     const res = await runLauncher(["--version"], { CADDY_MCP_RUNTIME: "node" });
     expect(res.code, res.stderr).toBe(0);
@@ -212,11 +243,28 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: runtime selection", () => {
     expect(res.stderr).not.toContain("names no host");
   }, 30000);
 
+  it("says nothing about the sandbox under CADDY_MCP_RUNTIME=node, which has none", async () => {
+    // Node mode never spawns oam, so the grant list is never built. It used to
+    // be built anyway (for the plan) and warned about a sandbox that could not
+    // exist: an open net grant for a schemeless CADDY_ADMIN_URL, or an invalid
+    // CADDY_MCP_SANDBOX value.
+    for (const sandbox of ["1", "yes"]) {
+      const res = await runLauncher(
+        ["--version"],
+        isolated({ CADDY_MCP_RUNTIME: "node", CADDY_MCP_SANDBOX: sandbox, CADDY_ADMIN_URL: "localhost:2019" }),
+      );
+      expect(res.code, res.stderr).toBe(0);
+      expect(res.stdout.trim()).toMatch(/^caddy-mcp \d+\.\d+\.\d+/);
+      expect(res.stderr, `CADDY_MCP_SANDBOX=${sandbox}`).not.toContain("names no host");
+      expect(res.stderr, `CADDY_MCP_SANDBOX=${sandbox}`).not.toContain("WITHOUT the sandbox");
+    }
+  }, 45000);
+
   it("reports a missing dist/index.js on the primary in-process path through the launcher's own reporter", async () => {
     // A copy of the launcher with no dist/ beside it: the in-process import()
     // rejects, and unreported at ESM top level that is a raw ERR_MODULE_NOT_FOUND
     // stack trace instead of one caddy-mcp line.
-    const root = mkdtempSync(join(tmpdir(), "caddy-mcp-launcher-nodist-"));
+    const root = mkTemp("caddy-mcp-launcher-nodist-");
     mkdirSync(join(root, "bin"));
     const copy = join(root, "bin", "caddy-mcp.mjs");
     writeFileSync(copy, readFileSync(LAUNCHER));
@@ -476,7 +524,7 @@ describe("launcher: pickNewest()", () => {
  * launcher. That is the only way to tell "served in-process" from "handed off
  * to a child that printed the same version".
  *
- * CADDY_MCP_RUNTIME and CADDY_MCP_SANDBOX are REMOVED before `extraEnv`
+ * CADDY_MCP_RUNTIME, CADDY_MCP_SANDBOX and CADDY_ADMIN_URL are REMOVED before `extraEnv`
  * applies, so a value exported by the developer's shell cannot change what is
  * being asserted.
  *
@@ -510,7 +558,13 @@ function runOnHost(
   ];
   return runLauncher(
     ["--version"],
-    { OAM_BIN: process.execPath, CADDY_MCP_RUNTIME: undefined, CADDY_MCP_SANDBOX: undefined, ...extraEnv },
+    {
+      OAM_BIN: process.execPath,
+      CADDY_MCP_RUNTIME: undefined,
+      CADDY_MCP_SANDBOX: undefined,
+      CADDY_ADMIN_URL: undefined,
+      ...extraEnv,
+    },
     undefined,
     preload,
   );
@@ -520,9 +574,9 @@ const IN_PROCESS_MARKER = /LAUNCHER_ARGV1=.*dist[\\/]index\.js/;
 const HANDED_OFF_MARKER = /LAUNCHER_ARGV1=.*caddy-mcp\.mjs/;
 const servedVersion = (run: RunResult) => run.code === 0 && /^caddy-mcp \d+\.\d+\.\d+/.test(run.stdout.trim());
 
-// The in-process path imports dist/index.js, so it needs a build, like the
-// runtime-selection block above.
-describe.skipIf(!existsSync(DIST_CLI))("launcher: on an oam host", () => {
+// The in-process path imports dist/index.js, so it needs a build (and a fresh
+// one), like the runtime-selection block above.
+describe.skipIf(needsBuild)("launcher: on an oam host", () => {
   // Each case boots one to three Node processes (launcher, the `--version`
   // probe, the spawned child), which outruns the suite's 30s default on a
   // contended Windows box.
@@ -585,7 +639,7 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: on an oam host", () => {
  * Nothing usable to spawn. The launcher must still serve -- on the right
  * runtime -- or refuse loudly, and never serve on an oam below the floor.
  */
-describe.skipIf(!existsSync(DIST_CLI))("launcher: with no usable oam", () => {
+describe.skipIf(needsBuild)("launcher: with no usable oam", () => {
   const TIMEOUT_MS = 45000;
 
   it(
@@ -605,7 +659,7 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: with no usable oam", () => {
   it(
     "refuses to serve on a below-floor oam host when there is no Node either",
     async () => {
-      const noNode = mkdtempSync(join(tmpdir(), "caddy-mcp-launcher-nopath-"));
+      const noNode = mkTemp("caddy-mcp-launcher-nopath-");
       const run = await runOnHost("0.9.0", isolated({ PATH: noNode, OAM_BIN: MISSING_OAM }));
       expect(run.code, JSON.stringify(run)).toBe(1);
       expect(run.stdout.trim(), "nothing may be served").toBe("");
@@ -620,7 +674,7 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: with no usable oam", () => {
       // The host oam is at the floor, so there is no "older than" reason to
       // lead with and `oam self-update` would fix nothing: the message must
       // still be a sentence, and must point at Node or the variable.
-      const noNode = mkdtempSync(join(tmpdir(), "caddy-mcp-launcher-nopath-"));
+      const noNode = mkTemp("caddy-mcp-launcher-nopath-");
       const run = await runOnHost(
         "0.22.0",
         isolated({ PATH: noNode, CADDY_MCP_RUNTIME: "node", OAM_BIN: MISSING_OAM }),
@@ -718,7 +772,7 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: with no usable oam", () => {
  * `<node> [flags] run dist/index.js`, which dies with MODULE_NOT_FOUND and no
  * fallback because the spawn itself succeeded. Cross-platform: no bash fake.
  */
-describe.skipIf(!existsSync(DIST_CLI))("launcher: a non-oam OAM_BIN", () => {
+describe.skipIf(needsBuild)("launcher: a non-oam OAM_BIN", () => {
   it("auto passes it over, says so, and serves on Node", async () => {
     const res = await runLauncher(["--version"], isolated({ OAM_BIN: process.execPath }));
     expect(res.code, res.stderr).toBe(0);
@@ -759,13 +813,13 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: a non-oam OAM_BIN", () => {
  * emits 'error' and THEN 'close' with the negative errno, so a close handler
  * that does not wait for 'spawn' exits the launcher in the middle of the
  * fallback 'error' just started, and nothing serves. A Node host listens for
- * 'exit' instead, which a failed spawn never emits -- which is why the POSIX
+ * 'exit' instead, which a failed spawn never emits -- which is why the Node-host
  * "spawn failure fallback" block below could not catch this.
  *
  * The preload makes the FIRST spawn target a path that does not exist; any
  * later spawn (the Node handoff) runs normally. Cross-platform: no bash fake.
  */
-describe.skipIf(!existsSync(DIST_CLI))("launcher: failed spawn on an oam host", () => {
+describe.skipIf(needsBuild)("launcher: failed spawn on an oam host", () => {
   const TIMEOUT_MS = 45000;
   const FAIL_FIRST_SPAWN = [
     'import childProcess from "node:child_process";',
@@ -829,26 +883,110 @@ describe.skipIf(!existsSync(DIST_CLI))("launcher: failed spawn on an oam host", 
 });
 
 /**
- * Answering `--version` is MANDATORY for any stand-in oam.
+ * Stand-in oam binaries, cross-platform.
  *
- * Before spawning, the launcher runs a synchronous `execFileSync(oam,
- * ["--version"])` and requires >= OAM_MIN (0.22.0). A fake that ignores the
- * probe does not merely fail the gate -- if it wedges, the launcher waits out
- * the probe's 5s bound, and if it answers unparseably the launcher passes it
- * over and falls back to Node, so the test would measure the fallback path
- * while appearing to exercise the oam one.
+ * A fake is a small DATA file -- a marker line plus JSON -- and the `--import`
+ * preload below plays it inside the launcher process: the launcher's
+ * `execFileSync(fake, ["--version"])` returns the file's `banner`, and its
+ * `spawn(fake, argv)` writes `CHILD: <label>` and one `ARGV: <arg>` line per
+ * argument to stderr and exits 0, standing in for an oam that ran and exited
+ * cleanly. Every other execFileSync/spawn is the real one, so the Node handoff
+ * and a spawn of a path that no longer exists behave exactly as they would.
  *
- * Shared by the POSIX-gated blocks below. The fakes are bash scripts, which is
- * also why those blocks skip on Windows: Node cannot spawn a .cmd/.bat without
- * `shell: true`, the same constraint that keeps the launcher's own discovery to
- * `.exe`.
+ * This replaced bash-script fakes, which kept every block that used them off
+ * Windows: Node cannot spawn a .cmd/.bat without `shell: true`, so no script
+ * fake could be executed there. Discovery is stat-only (existsSync), so a data
+ * file at the exact name discovery looks for (`oam.exe` on Windows) is found
+ * like a real binary.
+ *
+ * `vanish` deletes the file during the version probe: the probe passed, and the
+ * spawn that follows hits a path that is gone (ENOENT via 'error').
+ *
+ * Answering `--version` is MANDATORY for any stand-in: the launcher requires
+ * oam's banner at or above OAM_MIN (0.22.0) before it spawns, so a fake that
+ * answers unparseably is passed over and the test measures the Node fallback
+ * while appearing to exercise the oam path.
+ */
+interface FakeOam {
+  /** What `<fake> --version` prints. */
+  banner: string;
+  /** Named on stderr (`CHILD: <label>`) when the fake is spawned. */
+  label: string;
+  /** Delete the file during the version probe, so the spawn that follows fails. */
+  vanish?: boolean;
+}
+
+const FAKE_OAM_MARK = "caddy-mcp-fake-oam ";
+
+const FAKE_OAM_PRELOAD = [
+  'import childProcess from "node:child_process";',
+  'import { readFileSync, rmSync, statSync, writeSync } from "node:fs";',
+  'import { syncBuiltinESMExports } from "node:module";',
+  `const MARK = ${JSON.stringify(FAKE_OAM_MARK)};`,
+  "function fakeOf(cmd) {",
+  "  try {",
+  '    if (typeof cmd !== "string" || statSync(cmd).size > 4096) return null;',
+  '    const text = readFileSync(cmd, "utf-8");',
+  "    return text.startsWith(MARK) ? JSON.parse(text.slice(MARK.length)) : null;",
+  "  } catch {",
+  "    return null;",
+  "  }",
+  "}",
+  "const realExecFileSync = childProcess.execFileSync;",
+  "const realSpawn = childProcess.spawn;",
+  "childProcess.execFileSync = function (cmd, args, opts) {",
+  '  const fake = args?.[0] === "--version" ? fakeOf(cmd) : null;',
+  "  if (!fake) return realExecFileSync.call(this, cmd, args, opts);",
+  "  if (fake.vanish) rmSync(cmd, { force: true });",
+  "  return fake.banner;",
+  "};",
+  "childProcess.spawn = function (cmd, args, opts) {",
+  "  const fake = fakeOf(cmd);",
+  "  if (!fake) return realSpawn.call(this, cmd, args, opts);",
+  '  const lines = ["CHILD: " + fake.label, ...(args ?? []).map((a) => "ARGV: " + a)];',
+  '  writeSync(2, lines.join("\\n") + "\\n");',
+  "  process.exit(0);",
+  "};",
+  "syncBuiltinESMExports();",
+].join("\n");
+
+/** The executable name discovery looks for on this platform. */
+const OAM_EXE = isWin ? "oam.exe" : "oam";
+
+/** Write a stand-in oam into `dir` (a fresh temp dir by default); returns its path. */
+function writeFakeOam(fake: FakeOam, dir = mkTemp("caddy-mcp-fake-oam-")): string {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, OAM_EXE);
+  writeFileSync(file, `${FAKE_OAM_MARK}${JSON.stringify(fake)}`, "utf-8");
+  return file;
+}
+
+/** runLauncher with FAKE_OAM_PRELOAD loaded into the launcher process. */
+function runFaked(args: string[], env: Record<string, string | undefined>): Promise<RunResult> {
+  return runLauncher(args, env, undefined, [
+    "--import",
+    `data:text/javascript,${encodeURIComponent(FAKE_OAM_PRELOAD)}`,
+  ]);
+}
+
+/** The `ARGV: ` lines a spawned fake wrote, in order. */
+function spawnedArgv(stderr: string): string[] {
+  return stderr
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("ARGV: "))
+    .map((line) => line.slice("ARGV: ".length));
+}
+
+/**
+ * The bash stand-in the signal block still needs (it has to stay alive, trap
+ * signals and run its own shutdown, which the preload's exit-at-spawn cannot
+ * model). It answers the mandatory version probe the same way.
  */
 const VERSION_PROBE = ['if [ "$1" = "--version" ]; then echo "oam 0.22.0"; exit 0; fi'];
 
-/** Write an executable stand-in oam into `dir` (a fresh temp dir by default); returns its path. */
-function writeFake(body: string, dir = mkdtempSync(join(tmpdir(), "caddy-mcp-fake-oam-"))): string {
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, "oam");
+/** Write an executable bash stand-in into a fresh temp dir; returns its path. */
+function writeBashFake(body: string): string {
+  const file = join(mkTemp("caddy-mcp-fake-oam-"), "oam");
   writeFileSync(file, body, "utf-8");
   chmodSync(file, 0o755);
   return file;
@@ -857,12 +995,15 @@ function writeFake(body: string, dir = mkdtempSync(join(tmpdir(), "caddy-mcp-fak
 /**
  * Signal forwarding and escalation.
  *
- * POSIX only, deliberately: there are no POSIX signals on Windows, where
- * `child.kill(sig)` ignores the name and calls TerminateProcess. The launcher
- * therefore forwards nothing there and relies on the console delivering Ctrl-C
- * to the whole process group -- behavior this harness cannot drive.
+ * POSIX only, deliberately, and the one block the preload fakes cannot move to
+ * Windows: there are no POSIX signals there -- `child.kill(sig)` ignores the
+ * name and calls TerminateProcess, on the launcher this harness signals as
+ * much as on its child. The launcher therefore forwards nothing on Windows and
+ * relies on the console delivering Ctrl-C to the whole process group, which
+ * this harness cannot drive. The fakes also have to stay alive and trap a
+ * signal, so they are still bash scripts.
  */
-describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: signal handling", () => {
+describe.skipIf(isWin || needsBuild)("launcher: signal handling", () => {
   const GRACEFUL = [
     "#!/bin/bash",
     ...VERSION_PROBE,
@@ -884,14 +1025,25 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: signal handling", () 
 
   /** A stand-in oam that either shuts down cleanly on a signal or ignores it. */
   function fakeOam(kind: "graceful" | "wedged"): string {
-    return writeFake(kind === "graceful" ? GRACEFUL : WEDGED);
+    return writeBashFake(kind === "graceful" ? GRACEFUL : WEDGED);
   }
 
-  /** Signal the launcher `count` times, starting once the child is up. */
+  /**
+   * Signal the launcher `count` times, starting once the child is up.
+   *
+   * "Up" is matched against ALL stderr so far, not the latest chunk: a pipe
+   * can split "CHILD: up" across two reads. Isolated like every other case,
+   * except that PATH stays the real one -- the bash fake needs `sleep`, and
+   * OAM_BIN is usable, so discovery (the reason isolated() trims PATH) never
+   * runs.
+   */
   function runWithSignals(oam: string, count: number) {
     let fired = false;
-    return runLauncher([], { OAM_BIN: oam, CADDY_MCP_RUNTIME: "oam" }, (chunk, child) => {
-      if (fired || !chunk.includes("CHILD: up")) return;
+    let seen = "";
+    const env = isolated({ OAM_BIN: oam, CADDY_MCP_RUNTIME: "oam", PATH: process.env.PATH });
+    return runLauncher([], env, (chunk, child) => {
+      seen += chunk;
+      if (fired || !seen.includes("CHILD: up")) return;
       fired = true;
       for (let i = 0; i < count; i++) {
         setTimeout(() => child.kill("SIGINT"), i * 120);
@@ -908,6 +1060,9 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: signal handling", () 
     expect(res.ms).toBeLessThan(3000);
   }, 30000);
 
+  // SLOW, by design: ~5 s of real time. ESCALATE_AFTER_MS is a constant in
+  // the launcher with no override, and this case has to wait out the whole
+  // window to prove it was honored.
   it("escalates on a wedged child instead of hanging forever", async () => {
     // The regression this guards: forwarding used to be gated on `child.killed`,
     // which records only that kill() was CALLED, never that the child is gone.
@@ -933,18 +1088,13 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: signal handling", () 
  * `CADDY_MCP_SANDBOX=1` grant derivation.
  *
  * sandboxFlags() is module-scope inside an executable script, so there is
- * nothing to import: the seam is the same stand-in oam the block above uses,
- * told to echo the argv it was handed. That argv IS the contract -- every grant
+ * nothing to import: the seam is a stand-in oam (see FAKE_OAM_PRELOAD) that
+ * reports the argv it was handed. That argv IS the contract -- every grant
  * fails CLOSED, so a wrong one shows up as a connection error or a feature that
  * quietly does nothing, never as a complaint from the launcher.
- *
- * POSIX only for the same reason as the signal block: the fake is a bash script.
  */
-describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: sandbox grants", () => {
-  /** A stand-in oam that reports the argv it was given, one entry per line. */
-  const ECHO_ARGV = ["#!/bin/bash", ...VERSION_PROBE, 'for a in "$@"; do echo "ARGV: $a" >&2; done', "exit 0", ""].join(
-    "\n",
-  );
+describe.skipIf(needsBuild)("launcher: sandbox grants", () => {
+  const ECHO_ARGV: FakeOam = { banner: "oam 0.22.0\n", label: "echo" };
 
   /**
    * The argv the launcher handed oam, in order.
@@ -956,19 +1106,19 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: sandbox grants", () =
    * differently on a machine that exports its own CADDY_ADMIN_URL.
    */
   async function argvFor(env: Record<string, string | undefined>): Promise<string[]> {
-    const res = await runLauncher([], {
-      OAM_BIN: writeFake(ECHO_ARGV),
-      CADDY_MCP_RUNTIME: "oam",
-      CADDY_MCP_SANDBOX: "1",
-      CADDY_ADMIN_URL: undefined,
-      CADDY_MCP_SNAPSHOT_DIR: undefined,
-      ...env,
-    });
+    const res = await runFaked(
+      [],
+      isolated({
+        OAM_BIN: writeFakeOam(ECHO_ARGV),
+        CADDY_MCP_RUNTIME: "oam",
+        CADDY_MCP_SANDBOX: "1",
+        CADDY_MCP_SNAPSHOT_DIR: undefined,
+        ...env,
+      }),
+    );
     expect(res.code, res.stderr).toBe(0);
-    return res.stderr
-      .split("\n")
-      .filter((line) => line.startsWith("ARGV: "))
-      .map((line) => line.slice("ARGV: ".length));
+    expect(res.stderr, "the fake must have been spawned").toContain("CHILD: echo");
+    return spawnedArgv(res.stderr);
   }
 
   /** The value of a single `--flag=value` grant, or undefined when absent. */
@@ -999,14 +1149,17 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: sandbox grants", () =
   }, 30000);
 
   it("warns once and runs unsandboxed on any other value", async () => {
-    const res = await runLauncher([], {
-      OAM_BIN: writeFake(ECHO_ARGV),
-      CADDY_MCP_RUNTIME: "oam",
-      CADDY_MCP_SANDBOX: "yes",
-      CADDY_ADMIN_URL: undefined,
-      CADDY_MCP_SNAPSHOT_DIR: undefined,
-    });
+    const res = await runFaked(
+      [],
+      isolated({
+        OAM_BIN: writeFakeOam(ECHO_ARGV),
+        CADDY_MCP_RUNTIME: "oam",
+        CADDY_MCP_SANDBOX: "yes",
+        CADDY_MCP_SNAPSHOT_DIR: undefined,
+      }),
+    );
     expect(res.code, res.stderr).toBe(0);
+    expect(res.stderr).toContain("CHILD: echo");
     expect(res.stderr).not.toContain("ARGV: --permission");
     expect(res.stderr.match(/CADDY_MCP_SANDBOX="yes" is not 1 or true; running WITHOUT the sandbox/g)).toHaveLength(1);
   }, 30000);
@@ -1154,27 +1307,20 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: sandbox grants", () =
  * holding a fake ~/.oam/bin/oam, and PATH puts a second fake first, ahead of
  * the Node directory.
  *
- * POSIX only for the same reason as the blocks above: the fakes are bash
- * scripts, and here they must also sit at the exact names discovery looks for.
+ * The fakes sit at the exact name discovery looks for (OAM_EXE, so `oam.exe`
+ * on Windows, where LOCALAPPDATA -- also the temp HOME -- is searched too).
  */
-describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: discovery", () => {
+describe.skipIf(needsBuild)("launcher: discovery", () => {
   /** A stand-in oam reporting `version` that, when run, names itself on stderr. */
-  const fake = (version: string, label: string) =>
-    [
-      "#!/bin/bash",
-      `if [ "$1" = "--version" ]; then echo "oam ${version}"; exit 0; fi`,
-      `echo "CHILD: ${label}" >&2`,
-      "exit 0",
-      "",
-    ].join("\n");
+  const fake = (version: string, label: string): FakeOam => ({ banner: `oam ${version}\n`, label });
 
   /** An isolated env with a fake in ~/.oam/bin and another in a PATH dir. */
-  function withInstalledAndPath(installed: string, onPath: string, extra: Record<string, string | undefined> = {}) {
+  function withInstalledAndPath(installed: FakeOam, onPath: FakeOam, extra: Record<string, string | undefined> = {}) {
     const env = isolated(extra);
     const home = env.HOME as string;
-    writeFake(installed, join(home, ".oam", "bin"));
-    const pathDir = mkdtempSync(join(tmpdir(), "caddy-mcp-fake-path-"));
-    writeFake(onPath, pathDir);
+    writeFakeOam(installed, join(home, ".oam", "bin"));
+    const pathDir = mkTemp("caddy-mcp-fake-path-");
+    writeFakeOam(onPath, pathDir);
     return { ...env, PATH: `${pathDir}${delimiter}${env.PATH}` };
   }
 
@@ -1185,7 +1331,7 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: discovery", () => {
     const env = withInstalledAndPath(fake("0.22.0", "installed"), fake("0.23.0", "path"), {
       CADDY_MCP_RUNTIME: "oam",
     });
-    const res = await runLauncher([], env);
+    const res = await runFaked([], env);
     expect(res.code, res.stderr).toBe(0);
     expect(res.stderr).toContain("CHILD: path");
     expect(res.stderr).not.toContain("CHILD: installed");
@@ -1194,9 +1340,9 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: discovery", () => {
   it("finds an oam in OAM_INSTALL_DIR that is on neither PATH nor a default location", async () => {
     // OAM_INSTALL_DIR is the installer's target. An oam installed there and never
     // put on PATH used to be invisible to discovery.
-    const installDir = mkdtempSync(join(tmpdir(), "caddy-mcp-install-dir-"));
-    writeFake(fake("0.22.0", "install-dir"), installDir);
-    const res = await runLauncher([], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_INSTALL_DIR: installDir }));
+    const installDir = mkTemp("caddy-mcp-install-dir-");
+    writeFakeOam(fake("0.22.0", "install-dir"), installDir);
+    const res = await runFaked([], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_INSTALL_DIR: installDir }));
     expect(res.code, res.stderr).toBe(0);
     expect(res.stderr).toContain("CHILD: install-dir");
   }, 30000);
@@ -1205,7 +1351,7 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: discovery", () => {
     const env = withInstalledAndPath(fake("0.22.0", "installed"), fake("0.22.0", "path"), {
       CADDY_MCP_RUNTIME: "oam",
     });
-    const res = await runLauncher([], env);
+    const res = await runFaked([], env);
     expect(res.code, res.stderr).toBe(0);
     expect(res.stderr).toContain("CHILD: installed");
     expect(res.stderr).not.toContain("CHILD: path");
@@ -1213,15 +1359,15 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: discovery", () => {
 
   it("passes over a below-floor oam, installed or OAM_BIN, and says so", async () => {
     const env = withInstalledAndPath(fake("0.21.1", "installed"), fake("0.22.0", "path"), {
-      OAM_BIN: writeFake(fake("0.8.9", "override")),
+      OAM_BIN: writeFakeOam(fake("0.8.9", "override")),
     });
-    const res = await runLauncher([], env);
+    const res = await runFaked([], env);
     expect(res.code, res.stderr).toBe(0);
     expect(res.stderr).toContain("CHILD: path");
     expect(res.stderr).not.toMatch(/CHILD: (installed|override)/);
     // The OAM_BIN note names the binary that was used instead.
     expect(res.stderr).toMatch(
-      /^caddy-mcp: OAM_BIN=.* is oam 0\.8\.9, older than 0\.22\.0; using .*oam \(oam 0\.22\.0\)\.$/m,
+      /^caddy-mcp: OAM_BIN=.* is oam 0\.8\.9, older than 0\.22\.0; using .*oam(\.exe)? \(oam 0\.22\.0\)\.$/m,
     );
   }, 30000);
 });
@@ -1236,11 +1382,10 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: discovery", () => {
  * not an error under auto: the launcher falls back to Node and says so.
  *
  * Isolated, so no real oam can be discovered once the fake is passed over.
- * POSIX only for the same reason as the blocks above: the fakes are bash scripts.
  */
-describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: version gate fallback", () => {
+describe.skipIf(needsBuild)("launcher: version gate fallback", () => {
   /** An oam that satisfies discovery but is older than the launcher's floor. */
-  const TOO_OLD = ["#!/bin/bash", 'echo "oam 0.8.9"', "exit 0", ""].join("\n");
+  const TOO_OLD: FakeOam = { banner: "oam 0.8.9\n", label: "too-old" };
 
   /**
    * An oam that runs cleanly and answers with something the launcher's
@@ -1248,13 +1393,13 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: version gate fallback
    * the causes a test cannot construct portably -- wrong arch, a non-oam binary
    * on OAM_BIN, a file deleted between the stat and the probe.
    */
-  const UNREADABLE = ["#!/bin/bash", 'echo "not a version"', "exit 0", ""].join("\n");
+  const UNREADABLE: FakeOam = { banner: "not a version\n", label: "unreadable" };
 
   it("falls back to Node when the oam it was given is too old", async () => {
     // CADDY_MCP_RUNTIME left unset by isolated(), not set to "auto": auto is the
     // default and the mode every install actually runs in, so the documented
     // fallback has to hold without the variable being present at all.
-    const res = await runLauncher(["--version"], isolated({ OAM_BIN: writeFake(TOO_OLD) }));
+    const res = await runFaked(["--version"], isolated({ OAM_BIN: writeFakeOam(TOO_OLD) }));
     expect(res.code, res.stderr).toBe(0);
     // Exit 0 alone would also pass on a launcher that started nothing. The
     // version on stdout is what proves the Node fallback actually SERVED.
@@ -1269,7 +1414,7 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: version gate fallback
   it("rejects an oam older than the supported floor under CADDY_MCP_RUNTIME=oam", async () => {
     // The loud counterpart of the case above. The version gate has to tell "too
     // old" apart from "unreadable" -- they have different remedies.
-    const res = await runLauncher(["--version"], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: writeFake(TOO_OLD) }));
+    const res = await runFaked(["--version"], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: writeFakeOam(TOO_OLD) }));
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("is oam 0.8.9, older than 0.22.0");
     // An outdated oam is fixed in place; sending this user to the website
@@ -1279,9 +1424,9 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: version gate fallback
   }, 30000);
 
   it("falls back to Node when oam does not report a readable version", async () => {
-    const res = await runLauncher(
+    const res = await runFaked(
       ["--version"],
-      isolated({ CADDY_MCP_RUNTIME: "auto", OAM_BIN: writeFake(UNREADABLE) }),
+      isolated({ CADDY_MCP_RUNTIME: "auto", OAM_BIN: writeFakeOam(UNREADABLE) }),
     );
     expect(res.code, res.stderr).toBe(0);
     expect(res.stdout.trim()).toMatch(/^caddy-mcp \d+\.\d+\.\d+/);
@@ -1297,9 +1442,9 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: version gate fallback
   it("names the unreadable binary, not self-update, under CADDY_MCP_RUNTIME=oam", async () => {
     // The loud counterpart of the case above: exit 1, with the detail and the
     // remedy for an unrunnable binary -- not an install, and not self-update.
-    const res = await runLauncher(
+    const res = await runFaked(
       ["--version"],
-      isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: writeFake(UNREADABLE) }),
+      isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: writeFakeOam(UNREADABLE) }),
     );
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("could not be run, or did not report a version this launcher understands");
@@ -1321,26 +1466,24 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: version gate fallback
  * would take the server down for every host whose oam went missing.
  *
  * The fake DELETES ITSELF during the probe, which is one of the causes that
- * comment lists. Deletion rather than chmod because a running bash holds its own
- * open fd (so the script finishes normally) while the launcher's next use of that
- * path fails with ENOENT, and unlink behaves the same on every filesystem the
- * suite might run on -- the exec bit does not.
- *
- * POSIX only, like the blocks above: the fake is a bash script.
+ * comment lists: the launcher's real spawn then hits a path that is gone
+ * (ENOENT, reported through 'error'), on every platform alike. Unlike the
+ * "failed spawn on an oam host" block, this runs on a plain Node host, which
+ * inherits stdio and listens for 'exit'.
  */
-describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: spawn failure fallback", () => {
+describe.skipIf(needsBuild)("launcher: spawn failure fallback", () => {
   /**
-   * Answers `--version` with a supported version, then vanishes. The "CHILD: up"
-   * line is never reached: it exists so a spawn that unexpectedly SUCCEEDS is
+   * Answers `--version` with a supported version, then vanishes. "CHILD: up"
+   * is never written: it exists so a spawn that unexpectedly SUCCEEDS is
    * visible as a failed assertion rather than passing for the wrong reason.
    */
-  const VANISHING = ["#!/bin/bash", 'rm -f "$0"', ...VERSION_PROBE, 'echo "CHILD: up" >&2', "exit 0", ""].join("\n");
+  const VANISHING: FakeOam = { banner: "oam 0.22.0\n", label: "up", vanish: true };
 
   it("falls back to Node when a version-passing oam cannot be spawned", async () => {
-    const res = await runLauncher(["--version"], {
-      CADDY_MCP_RUNTIME: "auto",
-      OAM_BIN: writeFake(VANISHING),
-    });
+    const res = await runFaked(
+      ["--version"],
+      isolated({ CADDY_MCP_RUNTIME: "auto", OAM_BIN: writeFakeOam(VANISHING) }),
+    );
     expect(res.code, res.stderr).toBe(0);
     expect(res.stdout.trim()).toMatch(/^caddy-mcp \d+\.\d+\.\d+/);
     // Proves the version came from the in-process fallback rather than from an
@@ -1351,10 +1494,7 @@ describe.skipIf(isWin || !existsSync(DIST_CLI))("launcher: spawn failure fallbac
   it("fails loudly on an unspawnable oam under CADDY_MCP_RUNTIME=oam", async () => {
     // Same failure, opposite contract: explicitly demanding oam must not quietly
     // run a different runtime than the operator asked for.
-    const res = await runLauncher(["--version"], {
-      CADDY_MCP_RUNTIME: "oam",
-      OAM_BIN: writeFake(VANISHING),
-    });
+    const res = await runFaked(["--version"], isolated({ CADDY_MCP_RUNTIME: "oam", OAM_BIN: writeFakeOam(VANISHING) }));
     expect(res.code).toBe(1);
     expect(res.stderr).toContain("failed to launch oam");
     expect(res.stdout).toBe("");

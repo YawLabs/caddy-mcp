@@ -1,34 +1,40 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ApiResponse } from "./api.js";
 import * as api from "./api.js";
+import { errorMessage } from "./format.js";
 import { applyMetricsControls, METRICS_DEFAULT_MAX_LINES, metricsBodyText } from "./tools/operational.js";
 
-/**
- * Error body for a failed resource read. Mirrors the tool-side fallback in
- * format.ts: `error` is optional on ApiResponse, and only the failure paths
- * api.ts builds itself are guaranteed to fill it -- so interpolating it bare
- * renders the literal string "Error: undefined" to the client. Falling back to
- * the status code at least tells the caller what the server said.
- */
+/** Error body for a failed resource read: the same text, and fallback, a tool's error gets (format.ts). */
 function errorText(res: ApiResponse): string {
-  return `Error: ${res.error || `HTTP ${res.status}`}`;
+  return `Error: ${errorMessage(res)}`;
 }
 
 export function registerResources(server: McpServer) {
-  server.resource("caddy-config", "caddy://config", { description: "Current Caddy JSON configuration" }, async () => {
-    const res = await api.configGet();
-    return {
-      contents: [
-        {
-          uri: "caddy://config",
-          mimeType: res.ok ? "application/json" : "text/plain",
-          text: res.ok ? JSON.stringify(res.data ?? {}, null, 2) : errorText(res),
-        },
-      ],
-    };
-  });
+  // registerResource, not the deprecated server.resource: same (name, uri,
+  // metadata, callback) order, and the same resources/list output.
+  server.registerResource(
+    "caddy-config",
+    "caddy://config",
+    { description: "Current Caddy JSON configuration" },
+    async () => {
+      const res = await api.configGet();
+      // `null` stays `null`: it is what Caddy answers for an instance with NO
+      // config (never loaded, or root-deleted), and rendering it as `{}` made
+      // that indistinguishable from a loaded-but-empty config. Only a missing
+      // body (`undefined`, not valid JSON on its own) falls back to `{}`.
+      return {
+        contents: [
+          {
+            uri: "caddy://config",
+            mimeType: res.ok ? "application/json" : "text/plain",
+            text: res.ok ? JSON.stringify(res.data === undefined ? {} : res.data, null, 2) : errorText(res),
+          },
+        ],
+      };
+    },
+  );
 
-  server.resource(
+  server.registerResource(
     "caddy-upstreams",
     "caddy://upstreams",
     {
@@ -54,7 +60,7 @@ export function registerResources(server: McpServer) {
     },
   );
 
-  server.resource(
+  server.registerResource(
     "caddy-metrics",
     "caddy://metrics",
     {
@@ -86,7 +92,7 @@ export function registerResources(server: McpServer) {
     },
   );
 
-  server.resource(
+  server.registerResource(
     "caddy-servers",
     "caddy://servers",
     {

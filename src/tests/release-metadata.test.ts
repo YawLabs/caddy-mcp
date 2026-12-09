@@ -4,10 +4,9 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 // Resolve via import.meta.url so this works regardless of process.cwd(). Only
-// vitest runs this file, from src/, one level below the repo root, so one hop
-// reaches the root. (It is never compiled: tsconfig.build.json excludes
-// src/**/*.test.ts.)
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// vitest runs this file, from src/tests/, two levels below the repo root. (It is
+// never compiled: tsconfig.build.json excludes src/tests.)
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 function readJson(rel: string): Record<string, unknown> {
   return JSON.parse(readFileSync(resolve(repoRoot, rel), "utf-8")) as Record<string, unknown>;
@@ -72,6 +71,12 @@ describe("release.sh MCP Registry calls", () => {
   // release.sh runs each call to it -- every login and every publish attempt --
   // through mcp_bounded, its time limit. A call added or edited without it
   // would hang the release on a registry that never answers.
+  //
+  // A known limit: this pins the shape PER LINE. A call split with a trailing
+  // `\` continuation -- `mcp_bounded \` on one line, `"$MP" publish` on the
+  // next -- puts the `"$MP"` on a line without the wrapper and fails here,
+  // which is the safe direction; but `"$MP" \` then `publish` on the next line
+  // matches neither filter and slips past unchecked. Keep each call on one line.
   it("runs every mcp-publisher login and publish through mcp_bounded", () => {
     const calls = releaseSh
       .split("\n")

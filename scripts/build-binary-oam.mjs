@@ -101,10 +101,6 @@ await esbuild.build({
   // in the compiled binary). Version reads still prefer the __VERSION__ define.
   banner: { js: "const __oamImportMetaUrl = require('node:url').pathToFileURL(__filename).href;" },
   define: { __VERSION__: JSON.stringify(version), "import.meta.url": "__oamImportMetaUrl" },
-  // Optional native addons some servers pull transitively are require()'d
-  // inside try/catch; mark them external so esbuild doesn't choke on the .node
-  // binary -- they degrade gracefully when absent.
-  external: ["cpu-features"],
   outfile: bundlePath,
 });
 console.log(`bundle: ${fmtSize(bundlePath)}`);

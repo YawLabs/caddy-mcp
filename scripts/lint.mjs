@@ -39,6 +39,7 @@
  * Escape hatches, in case the platform assumption ages badly:
  *   YAWLABS_BIOME_BIN=<path>   use exactly this binary, skip all detection
  *   YAWLABS_BIOME_NATIVE=1     force the normal platform binary on any host
+ *                              (1 or true, any case, surrounding space ignored)
  */
 
 import { spawnSync } from "node:child_process";
@@ -214,7 +215,11 @@ function resolveBinary() {
   // the broken builds crash rather than reporting anything, so a probe that
   // passes is not evidence the real `check` run will, and the x64 build of the
   // same version is correct on every host either way.
-  const preferEmulatedX64 = isWindows && process.arch === "arm64" && process.env.YAWLABS_BIOME_NATIVE !== "1";
+  // The opt-out is read like the launcher's parseOptIn (bin/caddy-mcp.mjs):
+  // trimmed, and 1 or true in any case. cmd.exe's `set YAWLABS_BIOME_NATIVE=1 && ...`
+  // keeps the trailing space, which an exact "1" compare silently ignored.
+  const nativeOptIn = /^(1|true)$/i.test((process.env.YAWLABS_BIOME_NATIVE ?? "").trim());
+  const preferEmulatedX64 = isWindows && process.arch === "arm64" && !nativeOptIn;
   if (preferEmulatedX64) return emulatedX64Binary(installedBiomeVersion());
 
   const native = nativeBinary();

@@ -2,16 +2,32 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterAll, describe, expect, it } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 /**
  * Tests for scripts/check-yaw-mcp-floor.mjs, the drift half (offline). Like
- * src/tests/oam-floor.test.ts, the subject lives in scripts/, which tsconfig does
- * not include, so it is exercised as a subprocess, the way release.sh runs it.
+ * src/tests/oam-floor.test.ts, the checker is exercised as a subprocess, the way
+ * release.sh runs it, so exit codes and output are what is asserted; only its
+ * exported constants are imported (below).
  */
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CHECKER = join(REPO_ROOT, "scripts", "check-yaw-mcp-floor.mjs");
+
+// The floor itself comes from the script, so bumping YAW_MCP_MIN does not also
+// mean hunting its value down in these fixtures. Importing is safe: the script
+// runs main() only when invoked directly.
+let YAW_MCP_MIN: string;
+let YAW_MCP_COMPLIANCE_RANGE: string;
+beforeAll(async () => {
+  // A computed specifier keeps tsc from resolving the untyped .mjs.
+  const mod = (await import(pathToFileURL(CHECKER).href)) as {
+    YAW_MCP_MIN: string;
+    YAW_MCP_COMPLIANCE_RANGE: string;
+  };
+  YAW_MCP_MIN = mod.YAW_MCP_MIN;
+  YAW_MCP_COMPLIANCE_RANGE = mod.YAW_MCP_COMPLIANCE_RANGE;
+});
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -48,7 +64,9 @@ describe("the Yaw MCP floor is consistent across this repo", () => {
 
 describe("check-yaw-mcp-floor catches drift", () => {
   it("passes a tree with the pinned range and a current claim", () => {
-    const r = runChecker(fixture({ compliance: "^0.20.4", readme: "Tested with Yaw MCP 1.1.18 or newer.\n" }));
+    const r = runChecker(
+      fixture({ compliance: YAW_MCP_COMPLIANCE_RANGE, readme: `Tested with Yaw MCP ${YAW_MCP_MIN} or newer.\n` }),
+    );
     expect(r.code, r.out).toBe(0);
   });
 
@@ -59,7 +77,7 @@ describe("check-yaw-mcp-floor catches drift", () => {
   });
 
   it("does not require the devDependency at all", () => {
-    const r = runChecker(fixture({ readme: "Tested with Yaw MCP 1.1.18 or newer.\n" }));
+    const r = runChecker(fixture({ readme: `Tested with Yaw MCP ${YAW_MCP_MIN} or newer.\n` }));
     expect(r.code, r.out).toBe(0);
   });
 

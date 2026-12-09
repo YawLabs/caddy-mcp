@@ -108,8 +108,9 @@
  * the network. See sandboxFlags for the mechanism.
  *
  * Child-process stays denied: this server drives Caddy entirely over its admin
- * HTTP API and never shells out to the `caddy` binary (the only execFileSync
- * calls in the repo are in src/tests/). Filesystem stays denied too, EXCEPT when
+ * HTTP API and never shells out to the `caddy` binary: nothing under src/
+ * outside src/tests/ imports node:child_process (this launcher and scripts/ do,
+ * but neither runs inside the sandbox). Filesystem stays denied too, EXCEPT when
  * CADDY_MCP_SNAPSHOT_DIR is set: snapshot persistence is the one feature that
  * touches disk, so that directory -- and nothing else -- is granted read+write.
  *
@@ -209,9 +210,12 @@ function pathKey(p) {
  * scripts/runtime.mjs carries its OWN findOam that DOES walk the full PATHEXT.
  * That is a deliberate difference, not drift: it serves the build and
  * typecheck scripts, drops whatever fails its execFileSync probe, and has no
- * diagnostic to give, so a wider walk there only ever finds more. Here a
- * collected .cmd would cost a probe that cannot succeed, and add a "could not
- * be run" note beside the shim note that actually says what to do about it.
+ * diagnostic to give. The wider walk does NOT find more there on current Node:
+ * a .cmd/.bat probe throws EINVAL and is dropped, so in practice it ends up
+ * with the same .exe set this one collects, at the cost of a wasted probe per
+ * shim -- harmless for a build script. Here a collected .cmd would cost the
+ * same doomed probe AND add a "could not be run" note beside the shim note
+ * that actually says what to do about it.
  * Same question, different constraint; change one and re-read the other.
  */
 function discoverOamPaths() {
@@ -895,7 +899,14 @@ const hostOam = process.versions.oam;
 // The sandbox is read off the grant list rather than CADDY_MCP_SANDBOX, so
 // "would the spawn carry --permission" cannot drift from what the spawn below
 // actually passes.
-const plan = runtimePlan({ mode, hostOam, sandbox: sandboxFlags().length > 0 });
+//
+// Not read at all under CADDY_MCP_RUNTIME=node: that mode never spawns oam, so
+// there is no sandbox to derive, and sandboxFlags() would otherwise print its
+// warnings -- "grants network access to EVERY host" for a schemeless
+// CADDY_ADMIN_URL, "running WITHOUT the sandbox" for a bad CADDY_MCP_SANDBOX --
+// about a sandbox that was never going to exist. runtimePlan ignores the value
+// in node mode anyway.
+const plan = runtimePlan({ mode, hostOam, sandbox: mode === "node" ? false : sandboxFlags().length > 0 });
 
 if (plan === "in-process") {
   await runInProcess().catch(startFailed);

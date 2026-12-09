@@ -25,158 +25,66 @@ afterAll(() => {
 });
 
 describe("caddy-mcp tools", () => {
-  it("registers exactly 18 tools", async () => {
-    const registeredTools: string[] = [];
+  /**
+   * Every tool registration, in order, from ONE pass over the register
+   * functions: [name, description] per `server.tool` call. Resources go to a
+   * no-op on both the legacy `resource` and the `registerResource` API, so the
+   * count below cannot pick them up whichever one src/resources.ts uses.
+   */
+  async function registeredTools(): Promise<Array<[name: string, description: unknown]>> {
+    const registered: Array<[string, unknown]> = [];
     const mockServer = {
       tool: vi.fn((...args: any[]) => {
-        registeredTools.push(args[0]);
+        registered.push([args[0], args[1]]);
       }),
       resource: vi.fn(),
+      registerResource: vi.fn(),
     };
-
-    // Import and call all register functions
     const { registerConfigTools } = await import("../tools/config.js");
     const { registerRouteTools } = await import("../tools/routes.js");
     const { registerAdaptTools } = await import("../tools/adapt.js");
     const { registerTlsTools } = await import("../tools/tls.js");
     const { registerOperationalTools } = await import("../tools/operational.js");
     const { registerResources } = await import("../resources.js");
-
     registerConfigTools(mockServer as any);
     registerRouteTools(mockServer as any);
     registerAdaptTools(mockServer as any);
     registerTlsTools(mockServer as any);
     registerOperationalTools(mockServer as any);
     registerResources(mockServer as any);
-
-    expect(registeredTools.length).toBe(18);
-  });
-
-  it("all tool names start with caddy_", async () => {
-    const registeredTools: string[] = [];
-    const mockServer = {
-      tool: vi.fn((...args: any[]) => {
-        registeredTools.push(args[0]);
-      }),
-      resource: vi.fn(),
-    };
-
-    const { registerConfigTools } = await import("../tools/config.js");
-    const { registerRouteTools } = await import("../tools/routes.js");
-    const { registerAdaptTools } = await import("../tools/adapt.js");
-    const { registerTlsTools } = await import("../tools/tls.js");
-    const { registerOperationalTools } = await import("../tools/operational.js");
-
-    registerConfigTools(mockServer as any);
-    registerRouteTools(mockServer as any);
-    registerAdaptTools(mockServer as any);
-    registerTlsTools(mockServer as any);
-    registerOperationalTools(mockServer as any);
-
-    // Count first: with nothing registered, the loop below would pass vacuously.
-    expect(registeredTools).toHaveLength(18);
-    for (const name of registeredTools) {
-      expect(name).toMatch(/^caddy_/);
-    }
-  });
-
-  it("all tools have unique names", async () => {
-    const registeredTools: string[] = [];
-    const mockServer = {
-      tool: vi.fn((...args: any[]) => {
-        registeredTools.push(args[0]);
-      }),
-      resource: vi.fn(),
-    };
-
-    const { registerConfigTools } = await import("../tools/config.js");
-    const { registerRouteTools } = await import("../tools/routes.js");
-    const { registerAdaptTools } = await import("../tools/adapt.js");
-    const { registerTlsTools } = await import("../tools/tls.js");
-    const { registerOperationalTools } = await import("../tools/operational.js");
-
-    registerConfigTools(mockServer as any);
-    registerRouteTools(mockServer as any);
-    registerAdaptTools(mockServer as any);
-    registerTlsTools(mockServer as any);
-    registerOperationalTools(mockServer as any);
-
-    expect(new Set(registeredTools).size).toBe(registeredTools.length);
-  });
-
-  const expectedTools = [
-    "caddy_config_get",
-    "caddy_config_set",
-    "caddy_config_delete",
-    "caddy_load",
-    "caddy_revert",
-    "caddy_config_by_id",
-    "caddy_reverse_proxy",
-    "caddy_add_route",
-    "caddy_remove_route",
-    "caddy_list_routes",
-    "caddy_adapt",
-    "caddy_tls",
-    "caddy_status",
-    "caddy_list_servers",
-    "caddy_upstreams",
-    "caddy_pki",
-    "caddy_metrics",
-    "caddy_stop",
-  ];
-
-  for (const name of expectedTools) {
-    it(`registers tool: ${name}`, async () => {
-      const registeredTools: string[] = [];
-      const mockServer = {
-        tool: vi.fn((...args: any[]) => {
-          registeredTools.push(args[0]);
-        }),
-        resource: vi.fn(),
-      };
-
-      const { registerConfigTools } = await import("../tools/config.js");
-      const { registerRouteTools } = await import("../tools/routes.js");
-      const { registerAdaptTools } = await import("../tools/adapt.js");
-      const { registerTlsTools } = await import("../tools/tls.js");
-      const { registerOperationalTools } = await import("../tools/operational.js");
-
-      registerConfigTools(mockServer as any);
-      registerRouteTools(mockServer as any);
-      registerAdaptTools(mockServer as any);
-      registerTlsTools(mockServer as any);
-      registerOperationalTools(mockServer as any);
-
-      expect(registeredTools).toContain(name);
-    });
+    return registered;
   }
 
-  it("all tools have descriptions", async () => {
-    const descriptions: string[] = [];
-    const mockServer = {
-      tool: vi.fn((...args: any[]) => {
-        descriptions.push(args[1]);
-      }),
-      resource: vi.fn(),
-    };
-
-    const { registerConfigTools } = await import("../tools/config.js");
-    const { registerRouteTools } = await import("../tools/routes.js");
-    const { registerAdaptTools } = await import("../tools/adapt.js");
-    const { registerTlsTools } = await import("../tools/tls.js");
-    const { registerOperationalTools } = await import("../tools/operational.js");
-
-    registerConfigTools(mockServer as any);
-    registerRouteTools(mockServer as any);
-    registerAdaptTools(mockServer as any);
-    registerTlsTools(mockServer as any);
-    registerOperationalTools(mockServer as any);
-
-    // Count first: with nothing registered, the loop below would pass vacuously.
-    expect(descriptions).toHaveLength(18);
-    for (const desc of descriptions) {
-      expect(desc).toBeTruthy();
-      expect(typeof desc).toBe("string");
+  it("registers exactly the 18 documented tools, each once, named caddy_* and described", async () => {
+    const registered = await registeredTools();
+    // One sorted toEqual pins the count, the exact names and uniqueness at once:
+    // a duplicate or a stray tool shows up as a diff against this list.
+    expect(registered.map(([name]) => name).sort()).toEqual(
+      [
+        "caddy_adapt",
+        "caddy_add_route",
+        "caddy_config_by_id",
+        "caddy_config_delete",
+        "caddy_config_get",
+        "caddy_config_set",
+        "caddy_list_routes",
+        "caddy_list_servers",
+        "caddy_load",
+        "caddy_metrics",
+        "caddy_pki",
+        "caddy_remove_route",
+        "caddy_revert",
+        "caddy_reverse_proxy",
+        "caddy_status",
+        "caddy_stop",
+        "caddy_tls",
+        "caddy_upstreams",
+      ].sort(),
+    );
+    for (const [name, description] of registered) {
+      expect(name).toMatch(/^caddy_/);
+      expect(typeof description, `${name} description`).toBe("string");
+      expect(description, `${name} description`).toBeTruthy();
     }
   });
 
@@ -193,9 +101,13 @@ describe("caddy-mcp tools", () => {
     // double-counts, or reads a lingering address as a config that failed to load.
     const toolDescriptions = new Map<string, string>();
     const resourceDescriptions = new Map<string, string>();
+    // `resource` and `registerResource` take (name, uri, metadata, ...) alike, so
+    // one recorder serves whichever API src/resources.ts registers through.
+    const recordResource = vi.fn((...args: any[]) => resourceDescriptions.set(args[1], args[2]?.description));
     const mockServer = {
       tool: vi.fn((...args: any[]) => toolDescriptions.set(args[0], args[1])),
-      resource: vi.fn((...args: any[]) => resourceDescriptions.set(args[1], args[2]?.description)),
+      resource: recordResource,
+      registerResource: recordResource,
     };
 
     const { registerOperationalTools } = await import("../tools/operational.js");
@@ -435,11 +347,14 @@ describe("caddy-mcp tools", () => {
 
   it("registers 4 resources", async () => {
     const resources: string[] = [];
+    // Either registration API: both take the resource name first.
+    const recordResource = vi.fn((...args: any[]) => {
+      resources.push(args[0]);
+    });
     const mockServer = {
       tool: vi.fn(),
-      resource: vi.fn((...args: any[]) => {
-        resources.push(args[0]);
-      }),
+      resource: recordResource,
+      registerResource: recordResource,
     };
 
     const { registerResources } = await import("../resources.js");
@@ -958,18 +873,24 @@ describe("caddy-mcp tools", () => {
   describe("api connection-error message", () => {
     const originalFetch = globalThis.fetch;
     const savedUrl = process.env.CADDY_ADMIN_URL;
+    const savedRetries = process.env.CADDY_MAX_RETRIES;
 
     afterEach(() => {
       globalThis.fetch = originalFetch;
-      if (savedUrl !== undefined) {
-        process.env.CADDY_ADMIN_URL = savedUrl;
-      } else {
-        delete process.env.CADDY_ADMIN_URL;
+      for (const [name, value] of [
+        ["CADDY_ADMIN_URL", savedUrl],
+        ["CADDY_MAX_RETRIES", savedRetries],
+      ] as const) {
+        if (value !== undefined) process.env[name] = value;
+        else delete process.env[name];
       }
     });
 
     it("strips query/path from URL in connect-failed message", async () => {
       process.env.CADDY_ADMIN_URL = "http://caddy.local:2019/some/path?token=secret";
+      // A network error is retryable: pinned to 0 so an exported value (or the
+      // default 2) cannot add backoff sleeps -- the message is all this reads.
+      process.env.CADDY_MAX_RETRIES = "0";
       globalThis.fetch = vi.fn(async () => {
         throw new TypeError("fetch failed");
       }) as any;

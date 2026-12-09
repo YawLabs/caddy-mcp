@@ -39,6 +39,13 @@ const SNAPSHOT_FILE_RE = /^snapshot-(\d+)-([\w-]+)\.json$/;
  * Opt-in rather than default because it writes whole Caddy configs to disk,
  * and those can carry secrets (ACME EAB keys, upstream credentials) that the
  * operator should choose to place deliberately.
+ *
+ * ONE DIRECTORY BELONGS TO ONE PROCESS. The directory is read once, at the
+ * first access, and from then on the in-memory ring is the truth this process
+ * serves `list` and `apply` from; nothing locks the directory or re-reads it.
+ * Two caddy-mcp processes pointed at the same directory each prune it down to
+ * their own newest snapshots -- deleting files the other still lists -- and
+ * neither sees the other's saves until it restarts. Give each server its own.
  */
 function snapshotDir(): string | undefined {
   const dir = process.env.CADDY_MCP_SNAPSHOT_DIR?.trim();
@@ -47,6 +54,55 @@ function snapshotDir(): string | undefined {
 
 let hydrated = false;
 
+/** Read and validate one persisted snapshot; undefined when it is not one this ring may replay. */
+function readSnapshotFile(dir: string, name: string): Snapshot | undefined {
+  const m = SNAPSHOT_FILE_RE.exec(name);
+  if (!m) return undefined;
+  try {
+    const config = JSON.parse(readFileSync(join(dir, name), "utf-8")) as unknown;
+    // Same invariant the in-memory save path enforces. Without it, a
+    // hand-edited or truncated-but-still-valid file ("str", [1,2], null)
+    // would enter the ring and get POSTed to /load by `caddy_revert apply`.
+    if (!isSnapshotableConfig(config)) return undefined;
+    return { config, timestamp: Number(m[1]), trigger: m[2] };
+  } catch {
+    // A corrupt or half-written snapshot must not take out the whole ring;
+    // it is skipped, and the ones that parse are kept.
+    return undefined;
+  }
+}
+
+/**
+ * The newest MAX_SNAPSHOTS VALID snapshots in `dir`, newest first, plus the
+ * snapshot-named files older than the last of them.
+ *
+ * Validity is decided BEFORE the cut, not after: taking the ten newest NAMES
+ * first and validating them second let a corrupt or non-object file take one
+ * of the ten slots, so a ring with a bad file in its newest ten came back
+ * short while older, valid snapshots sat unread. Files are read newest-first
+ * only until ten valid ones are found, so the I/O stays bounded by the ring
+ * size plus however many invalid files sit among the newest -- not by what the
+ * directory happens to hold. Timestamps are fixed-width epoch millis, so a
+ * lexicographic sort of the names matches a numeric one.
+ *
+ * `older` is every snapshot-named file past the tenth valid one, valid or not
+ * and unread: with ten newer valid snapshots in front of it, none of them can
+ * ever be loaded into the ring again.
+ */
+function scanDir(dir: string): { kept: Snapshot[]; older: string[] } {
+  const names = readdirSync(dir)
+    .filter((n) => SNAPSHOT_FILE_RE.test(n))
+    .sort()
+    .reverse();
+  const kept: Snapshot[] = [];
+  let i = 0;
+  for (; i < names.length && kept.length < MAX_SNAPSHOTS; i++) {
+    const snap = readSnapshotFile(dir, names[i]);
+    if (snap) kept.push(snap);
+  }
+  return { kept, older: names.slice(i) };
+}
+
 /** Read persisted snapshots into the ring once per process, newest first. */
 function hydrate(): void {
   if (hydrated) return;
@@ -54,41 +110,29 @@ function hydrate(): void {
   const dir = snapshotDir();
   if (!dir || !existsSync(dir)) return;
   try {
-    // Sort by NAME and take the newest MAX_SNAPSHOTS before reading anything:
-    // the timestamp is already in the filename, so reading every file only to
-    // discard all but ten would be blocking I/O proportional to whatever the
-    // directory happens to hold. Timestamps are fixed-width epoch millis, so a
-    // lexicographic sort matches a numeric one.
-    const names = readdirSync(dir)
-      .filter((n) => SNAPSHOT_FILE_RE.test(n))
-      .sort()
-      .reverse()
-      .slice(0, MAX_SNAPSHOTS);
-    const loaded: Snapshot[] = [];
-    for (const name of names) {
-      const m = SNAPSHOT_FILE_RE.exec(name);
-      if (!m) continue;
-      try {
-        const config = JSON.parse(readFileSync(join(dir, name), "utf-8")) as unknown;
-        // Same invariant the in-memory save path enforces. Without it, a
-        // hand-edited or truncated-but-still-valid file ("str", [1,2], null)
-        // would enter the ring and get POSTed to /load by `caddy_revert apply`.
-        if (!isSnapshotableConfig(config)) continue;
-        loaded.push({ config, timestamp: Number(m[1]), trigger: m[2] });
-      } catch {
-        // A corrupt or half-written snapshot must not take out the whole ring;
-        // skip it and keep the ones that parse.
-      }
-    }
-    loaded.sort((a, b) => b.timestamp - a.timestamp);
-    store.push(...loaded);
+    const { kept } = scanDir(dir);
+    kept.sort((a, b) => b.timestamp - a.timestamp);
+    store.push(...kept);
   } catch {
     // An unreadable directory degrades to in-memory rather than failing the
     // tool call -- persistence is a convenience, not a correctness requirement.
   }
 }
 
-/** Mirror the in-memory ring to disk, pruning files beyond MAX_SNAPSHOTS. */
+/**
+ * Mirror the in-memory ring to disk, pruning so what stays is the newest
+ * MAX_SNAPSHOTS VALID snapshots -- the same set hydrate() would load.
+ *
+ * Pruning used to go by name alone, so a newer corrupt or non-object file
+ * counted toward the ten and an older valid snapshot was deleted in its place:
+ * the next restart then came back with fewer rollback targets than the ring
+ * held. Now an invalid file never counts toward the ten. One that sits AMONG
+ * the newest ten valid ones is left alone rather than deleted -- it may be a
+ * file an operator is in the middle of editing, and deleting what this server
+ * cannot read is not its call while it is that recent -- and it is removed
+ * along with everything else once ten newer valid snapshots have been saved
+ * past it (scanDir's `older`), so invalid files cannot accumulate.
+ */
 function persist(snap: Snapshot): void {
   const dir = snapshotDir();
   if (!dir) return;
@@ -109,11 +153,7 @@ function persist(snap: Snapshot): void {
       encoding: "utf-8",
       mode: 0o600,
     });
-    const files = readdirSync(dir)
-      .filter((n) => SNAPSHOT_FILE_RE.test(n))
-      .sort()
-      .reverse();
-    for (const stale of files.slice(MAX_SNAPSHOTS)) {
+    for (const stale of scanDir(dir).older) {
       rmSync(join(dir, stale), { force: true });
     }
   } catch {
