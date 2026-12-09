@@ -37,6 +37,9 @@ vi.mock("../api.js", async (importOriginal) => {
     isRootConfigPath: actual.isRootConfigPath,
     // Pure ETag parsing for caddy_config_by_id's resolution step: real, like the two above.
     idObjectPath: actual.idObjectPath,
+    // Pure env read (the admin URL the config handlers echo into their admin
+    // notes): real, so a note names exactly the URL requests would go to.
+    getBaseUrl: actual.getBaseUrl,
   };
 });
 
@@ -94,6 +97,8 @@ const ROOT_CONFIG_PATHS = [
   "/config/.../",
   ".../",
   "//...",
+  "///...",
+  "config//...",
 ];
 
 function err(status: number, error: string): ApiResponse {
@@ -394,6 +399,10 @@ describe("tool handler behavior", () => {
       const text = (await handler({ from: "app.local", to: ["localhost:3000"], server: "srv99" })).content[0].text;
 
       expect(text).toContain('"routes": []');
+      // ...but no longer insists on it: the route tools now create the array on
+      // a routeless server themselves.
+      expect(text).not.toContain("must be present");
+      expect(text).toContain('"routes": [] is optional');
       expect(text).toContain('mode: "insert"');
       // "append" may be NAMED -- as the verb to avoid -- but never recommended.
       expect(text).not.toContain('mode: "append"');
@@ -567,8 +576,9 @@ describe("tool handler behavior", () => {
       // A real GET error (auth failure, transport, server-side bug) must NOT
       // be reinterpreted as "first-create" -- otherwise we'd POST a route the
       // caller didn't ask to create. Loose token "unknown" by itself must not
-      // trigger fallback either; only tight markers ("unknown object id" /
-      // "no id found") + status 404 do.
+      // trigger fallback either; only status 404 OR a tight body marker
+      // ("unknown object id" / "no id found") does -- either one alone (see the
+      // 500-with-marker test below).
       api.configByIdGet.mockResolvedValue(err(500, "unknown handler 'foo'"));
 
       const result = await handler({
@@ -655,6 +665,150 @@ describe("tool handler behavior", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("duplicate ID 'some-id'");
       expect(result.content[0].text).not.toContain("does not exist. Use caddy_list_servers");
+    });
+
+    it("first-create via id: a 500 carrying the unknown-id marker still counts as absent, and POSTs", async () => {
+      // isUnknownId is 404 OR a tight body marker, not 404 AND the marker: Caddy
+      // has answered an unknown @id with the phrase under a non-404 status, and
+      // the phrase alone is specific enough to trust. Pin that the POST happens.
+      api.configByIdGet.mockResolvedValue(err(500, "unknown object ID 'new-route'"));
+      api.configPost.mockResolvedValue(ok());
+
+      const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "srv0", id: "new-route" });
+
+      expect(api.configByIdSet).not.toHaveBeenCalled();
+      expect(api.configPost).toHaveBeenCalledWith(
+        "apps/http/servers/srv0/routes",
+        expect.objectContaining({ "@id": "new-route" }),
+      );
+      expect(result.content[0].text).toContain('Route created @id="new-route"');
+    });
+
+    describe("a server with no routes array", () => {
+      const ROUTELIST_ERR = err(
+        400,
+        "loading new config: loading http app module: provision http: server bare: json: cannot unmarshal object into Go struct field Server.routes of type caddyhttp.RouteList",
+      );
+      const ROUTE = {
+        match: [{ host: ["api.local"] }],
+        handle: [{ handler: "reverse_proxy", upstreams: [{ dial: "localhost:3000" }] }],
+        terminal: true,
+      };
+      const ROUTES = "apps/http/servers/bare/routes";
+
+      it("PUTs [route] when the routes key is absent", async () => {
+        api.configPost.mockResolvedValue(ROUTELIST_ERR);
+        api.configPut.mockResolvedValue(ok());
+
+        const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "bare" });
+
+        expect(api.configPut).toHaveBeenCalledWith(ROUTES, [ROUTE]);
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain("Route added");
+      });
+
+      it("does the same on the first-create @id path", async () => {
+        api.configByIdGet.mockResolvedValue(err(404, "unknown object ID"));
+        api.configPost.mockResolvedValue(ROUTELIST_ERR);
+        api.configPut.mockResolvedValue(ok());
+
+        const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "bare", id: "r1" });
+
+        expect(api.configPut).toHaveBeenCalledWith(ROUTES, [{ "@id": "r1", ...ROUTE }]);
+        expect(result.content[0].text).toContain('Route created @id="r1"');
+      });
+
+      it("PATCHes [route] when the key exists but holds null (PUT 409, re-read null)", async () => {
+        api.configPost.mockResolvedValue(ROUTELIST_ERR);
+        api.configPut.mockResolvedValue(err(409, "key already exists: routes"));
+        api.configGet.mockResolvedValue(ok(null));
+        api.configPatch.mockResolvedValue(ok());
+
+        const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "bare" });
+
+        expect(api.configGet).toHaveBeenCalledWith(ROUTES);
+        expect(api.configPatch).toHaveBeenCalledWith(ROUTES, [ROUTE]);
+        expect(result.isError).toBeFalsy();
+      });
+
+      it("appends with a second POST when another writer created the array meanwhile", async () => {
+        api.configPost.mockResolvedValueOnce(ROUTELIST_ERR).mockResolvedValueOnce(ok());
+        api.configPut.mockResolvedValue(err(409, "key already exists: routes"));
+        api.configGet.mockResolvedValue(ok([{ handle: [{ handler: "file_server" }] }]));
+
+        const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "bare" });
+
+        expect(api.configPost).toHaveBeenCalledTimes(2);
+        expect(api.configPost).toHaveBeenLastCalledWith(ROUTES, ROUTE);
+        expect(api.configPatch).not.toHaveBeenCalled();
+        expect(result.isError).toBeFalsy();
+      });
+
+      it("does not append a duplicate when the 409 came from its own replayed PUT", async () => {
+        // The PUT landed, its response was lost, api.ts replayed it, and the
+        // replay is what answered 409: the route is already there.
+        api.configPost.mockResolvedValue(ROUTELIST_ERR);
+        api.configPut.mockResolvedValue(err(409, "key already exists: routes"));
+        api.configGet.mockResolvedValue(
+          ok([{ terminal: true, handle: ROUTE.handle, match: ROUTE.match }]), // Caddy's key order
+        );
+
+        const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "bare" });
+
+        expect(api.configPost).toHaveBeenCalledTimes(1);
+        expect(api.configPatch).not.toHaveBeenCalled();
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain("Route added");
+      });
+
+      it("surfaces any other POST failure without trying the array write", async () => {
+        api.configPost.mockResolvedValue(
+          err(400, "json: cannot unmarshal string into Go value of type caddyhttp.Route"),
+        );
+
+        const result = await handler({ from: "api.local", to: ["localhost:3000"], server: "bare" });
+
+        expect(api.configPut).not.toHaveBeenCalled();
+        expect(result.isError).toBe(true);
+      });
+    });
+
+    it("defaults a portless http:// upstream to :80, and leaves a schemeless one as written", async () => {
+      // Once the scheme is stripped a dial is a socket address with nothing
+      // left to imply 80. A schemeless entry may be a Caddy network address,
+      // so it is never rewritten.
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({ from: "api.local", to: ["http://backend.internal"], server: "srv0" });
+      await handler({ from: "api.local", to: ["HTTP://[::1]", "http://::1", "http://b:8080"], server: "srv0" });
+      await handler({ from: "api.local", to: ["backend.internal"], server: "srv0" });
+
+      const dials = api.configPost.mock.calls.map((c: any[]) => c[1].handle[0].upstreams.map((u: any) => u.dial));
+      expect(dials).toEqual([["backend.internal:80"], ["[::1]:80", "[::1]:80", "b:8080"], ["backend.internal"]]);
+      // Still plain HTTP: no TLS transport.
+      expect("transport" in api.configPost.mock.calls[0][1].handle[0]).toBe(false);
+    });
+
+    it.each(["/", "https:///", "  /  "])("treats from=%j as a catch-all route with no matcher", async (from) => {
+      // path: ["/"] matches ONLY the literal root (Caddy path matchers are
+      // exact), so "/" now means every path, as "example.com/" already did.
+      api.configPost.mockResolvedValue(ok());
+
+      const result = await handler({ from, to: ["localhost:3000"], server: "srv0" });
+
+      expect(result.isError).toBeFalsy();
+      expect(api.configPost).toHaveBeenCalledWith("apps/http/servers/srv0/routes", {
+        handle: [{ handler: "reverse_proxy", upstreams: [{ dial: "localhost:3000" }] }],
+        terminal: true,
+      });
+    });
+
+    it("drops the bare-root path in the host form too (example.com/ -> host only)", async () => {
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({ from: "example.com/", to: ["localhost:3000"], server: "srv0" });
+
+      expect(api.configPost.mock.calls[0][1].match).toEqual([{ host: ["example.com"] }]);
     });
   });
 
@@ -810,7 +964,7 @@ describe("tool handler behavior", () => {
       // not a 404 -- verified against 2.11.4. So res.ok is true and the !ok guard
       // never fires; before this check, `data || {}` collapsed null into an empty
       // config and the tool cheerfully reported
-      //   Server "typo" (listen: default) -- no routes configured
+      //   Server "typo" (listen: none) -- no routes configured
       // with no isError, telling an operator a live-looking server is empty and
       // inviting them to overwrite it.
       api.configGet.mockResolvedValue(ok(body));
@@ -1066,30 +1220,41 @@ describe("tool handler behavior", () => {
 
     it("uses POST for append mode", async () => {
       api.configPost.mockResolvedValue(ok());
-      const result = await handler({ path: "apps/http", value: {}, mode: "append" });
-      expect(api.configPost).toHaveBeenCalled();
+      const result = await handler({ path: "apps/http", value: { a: 1 }, mode: "append" });
+      expect(api.configPost).toHaveBeenCalledWith("apps/http", { a: 1 });
       expect(api.configPatch).not.toHaveBeenCalled();
       expect(api.configPut).not.toHaveBeenCalled();
       expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toBeDefined();
+      expect(result.content[0].text).toBe("OK");
     });
 
     it("uses PATCH for overwrite mode", async () => {
       api.configPatch.mockResolvedValue(ok());
-      const result = await handler({ path: "apps/http", value: {}, mode: "overwrite" });
-      expect(api.configPatch).toHaveBeenCalled();
+      const result = await handler({ path: "apps/http", value: { a: 1 }, mode: "overwrite" });
+      expect(api.configPatch).toHaveBeenCalledWith("apps/http", { a: 1 });
       expect(api.configPost).not.toHaveBeenCalled();
+      expect(api.configPut).not.toHaveBeenCalled();
       expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toBeDefined();
+      expect(result.content[0].text).toBe("OK");
     });
 
     it("uses PUT for insert mode", async () => {
       api.configPut.mockResolvedValue(ok());
-      const result = await handler({ path: "apps/http/servers/srv0/routes/0", value: {}, mode: "insert" });
-      expect(api.configPut).toHaveBeenCalled();
+      const result = await handler({ path: "apps/http/servers/srv0/routes/0", value: { a: 1 }, mode: "insert" });
+      expect(api.configPut).toHaveBeenCalledWith("apps/http/servers/srv0/routes/0", { a: 1 });
       expect(api.configPost).not.toHaveBeenCalled();
+      expect(api.configPatch).not.toHaveBeenCalled();
       expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toBeDefined();
+      expect(result.content[0].text).toBe("OK");
+    });
+
+    it("defaults an absent mode to PATCH, as the schema and caddy_config_by_id do", async () => {
+      // Calling the handler directly bypasses zod's default; the write must
+      // still be the idempotent overwrite, never a POST that appends.
+      api.configPatch.mockResolvedValue(ok());
+      await handler({ path: "apps/http", value: { a: 1 } });
+      expect(api.configPatch).toHaveBeenCalledWith("apps/http", { a: 1 });
+      expect(api.configPost).not.toHaveBeenCalled();
     });
 
     it("leaves a non-root write exactly as it was: no confirm, no pre-read, no snapshot", async () => {
@@ -1245,10 +1410,11 @@ describe("tool handler behavior", () => {
         expect(result.content[0].text).not.toContain("If the write applied:");
       });
 
-      it("keeps no snapshot when the deadline fired but the prior config could not be read", async () => {
-        // Nothing was read, so there is nothing to keep: the timeout is passed
-        // through as-is, and no ring slot is spent on an empty capture.
-        api.configGet.mockResolvedValue(err(0, "Cannot connect to Caddy admin API"));
+      it("keeps no snapshot when the deadline fired and the prior config was known-empty", async () => {
+        // A config-less instance reads back as `null`: nothing to keep, and a
+        // value with no admin block cannot have moved anything -- the timeout
+        // is passed through as the api layer worded it.
+        api.configGet.mockResolvedValue(ok(null));
         api.configPatch.mockResolvedValue({
           ok: false,
           status: 0,
@@ -1259,13 +1425,11 @@ describe("tool handler behavior", () => {
         const result = await handler({ path: "", value: { apps: {} }, mode: "overwrite", confirm: true });
 
         expect(result.isError).toBe(true);
-        expect(result.content[0].text).toContain("the outcome is unknown");
-        expect(result.content[0].text).not.toContain("kept anyway");
+        expect(result.content[0].text).toBe(
+          "Error: Request timed out after 55000ms -- the outcome is unknown: Caddy may still be applying this change.",
+        );
         const { listSnapshots } = await import("../snapshots.js");
         expect(listSnapshots()).toHaveLength(0);
-        // No snapshot, but the admin note still rides along: the unread prior
-        // config may have set its own admin.listen, and the value sets none.
-        expect(result.content[0].text).toContain("If the write applied: The replaced config could not be read");
       });
 
       it("carries the admin note on a timed-out write even when no snapshot was kept", async () => {
@@ -1350,27 +1514,25 @@ describe("tool handler behavior", () => {
         expect(listSnapshots()).toHaveLength(0);
       });
 
-      it("still writes when the prior config could not be read, and says nothing was captured", async () => {
-        // The read is the safety net, not the gate: confirm=true was given, so
-        // the write proceeds, and the success says plainly that it cannot be
-        // reverted. Distinct wording from the `null` case above.
+      it.each(modes)("refuses mode %s when the prior config could not be read, sending nothing", async (mode) => {
+        // The confirm text promised a snapshot; without the read there is
+        // none, and the replaced config would be recorded nowhere. Refused
+        // with the read's own error, and distinct from the `null` case above,
+        // which is a read that succeeded.
         api.configGet.mockResolvedValue(err(0, "Cannot connect to Caddy admin API"));
-        api.configPatch.mockResolvedValue(ok());
 
-        const result = await handler({ path: "", value: { apps: {} }, mode: "overwrite", confirm: true });
+        const result = await handler({ path: "", value: { apps: {} }, mode, confirm: true });
 
-        expect(result.isError).toBeFalsy();
-        expect(api.configPatch).toHaveBeenCalledWith("", { apps: {} });
-        expect(result.content[0].text).toContain("could not be read");
+        expect(result.isError).toBe(true);
+        const text = result.content[0].text;
+        expect(text).toContain("could not read the current config before replacing it");
+        expect(text).toContain("Nothing was changed");
+        expect(text).toContain("Cannot connect to Caddy admin API");
+        expect(api.configPatch).not.toHaveBeenCalled();
+        expect(api.configPost).not.toHaveBeenCalled();
+        expect(api.configPut).not.toHaveBeenCalled();
         const { listSnapshots } = await import("../snapshots.js");
         expect(listSnapshots()).toHaveLength(0);
-        // "Could not be read" is not "set no admin.listen": the replaced config
-        // may have moved the endpoint, so the note names both possibilities
-        // instead of falling silent.
-        expect(result.content[0].text).toContain(
-          "The replaced config could not be read, so this server cannot tell whether it set an admin.listen of its own",
-        );
-        expect(result.content[0].text).toContain("CADDY_ADMIN_URL");
       });
 
       describe("the admin endpoint note", () => {
@@ -1379,9 +1541,10 @@ describe("tool handler behavior", () => {
         // endpoint moves when the two resolve to different addresses, in
         // EITHER direction. The wording stays hedged because $CADDY_ADMIN lives
         // in Caddy's environment and "{env.X}" can expand to empty.
-        // Every call passes mode "overwrite" explicitly: calling the handler
-        // directly bypasses zod, so an omitted mode is `undefined` and routes to
-        // POST, which this block does not mock.
+        // Every call passes mode "overwrite" explicitly. Calling the handler
+        // directly bypasses zod, so an omitted mode is `undefined`; writeAt
+        // sends that as PATCH too, but naming the mode keeps each test's verb
+        // visible next to the configPatch mock below.
         beforeEach(() => {
           api.configPatch.mockResolvedValue(ok());
         });
@@ -1632,7 +1795,8 @@ describe("tool handler behavior", () => {
           ok: false,
           status: 0,
           outcomeUnknown: true,
-          error: "Request timed out after 10000ms -- the outcome is unknown: Caddy may still be applying this change.",
+          // A root DELETE is a config change, so it runs on CADDY_LOAD_TIMEOUT (55 s).
+          error: "Request timed out after 55000ms -- the outcome is unknown: Caddy may still be applying this change.",
         } as ApiResponse);
 
         const result = await handler({ path: "", confirm: true });
@@ -1640,8 +1804,36 @@ describe("tool handler behavior", () => {
         expect(result.isError).toBe(true);
         expect(result.content[0].text).toContain("the outcome is unknown");
         expect(result.content[0].text).toContain("kept anyway, as snapshot [0] (trigger=caddy_config_delete)");
+        expect(result.content[0].text).toContain("restores what it unloaded");
+        // No admin.listen in the unloaded config: nothing can have moved.
+        expect(result.content[0].text).not.toContain("If the delete applied:");
         const { listSnapshots } = await import("../snapshots.js");
         expect(listSnapshots()[0]?.config).toEqual(prior);
+      });
+
+      it("names the unloaded admin.listen on a timed-out delete, as the success does", async () => {
+        // One note for both outcomes: the timeout used to hedge generically
+        // ("when the deleted config set an admin.listen of its own") even
+        // when it had read exactly which address that was.
+        api.configGet.mockResolvedValue(ok({ admin: { listen: "localhost:2020" }, apps: {} }));
+        api.configDelete.mockResolvedValue({
+          ok: false,
+          status: 0,
+          outcomeUnknown: true,
+          error: "Request timed out after 55000ms -- the outcome is unknown: Caddy may still be applying this change.",
+        } as ApiResponse);
+
+        const timedOut = await handler({ path: "", confirm: true });
+        expect(timedOut.content[0].text).toContain(
+          'If the delete applied: The unloaded config set admin.listen to "localhost:2020"',
+        );
+
+        const { clearSnapshots } = await import("../snapshots.js");
+        clearSnapshots();
+        api.configDelete.mockResolvedValue(ok({}));
+        const succeeded = await handler({ path: "", confirm: true });
+        const note = timedOut.content[0].text.split("If the delete applied:")[1].split(" If it did not apply")[0];
+        expect(succeeded.content[0].text).toContain(note);
       });
 
       it("reports an unsnapshotable prior config without calling it a read failure", async () => {
@@ -1659,22 +1851,20 @@ describe("tool handler behavior", () => {
         expect(listSnapshots()).toHaveLength(0);
       });
 
-      it("says the admin endpoint may have moved when the unloaded config could not be read", async () => {
-        // Same blind spot as a root write: an unread config may have set its
-        // own admin.listen. A config known to be empty (`null`) cannot have,
-        // and stays silent.
-        api.configDelete.mockResolvedValue(ok({}));
-
+      it("refuses when the config to unload could not be read, sending nothing", async () => {
+        // The confirm text promised a snapshot; an unread config cannot be
+        // snapshotted, and unloading it would record it nowhere.
         api.configGet.mockResolvedValue(err(0, "Cannot connect to Caddy admin API"));
-        const unread = await handler({ path: "", confirm: true });
-        expect(unread.isError).toBeFalsy();
-        expect(unread.content[0].text).toContain(
-          "The unloaded config could not be read, so this server cannot tell whether it set an admin.listen of its own",
-        );
 
-        api.configGet.mockResolvedValue(ok(null));
-        const empty = await handler({ path: "", confirm: true });
-        expect(empty.content[0].text).not.toContain("cannot tell whether");
+        const unread = await handler({ path: "", confirm: true });
+
+        expect(unread.isError).toBe(true);
+        expect(unread.content[0].text).toContain("could not read the current config before unloading it");
+        expect(unread.content[0].text).toContain("Nothing was changed");
+        expect(unread.content[0].text).toContain("Cannot connect to Caddy admin API");
+        expect(api.configDelete).not.toHaveBeenCalled();
+        const { listSnapshots } = await import("../snapshots.js");
+        expect(listSnapshots()).toHaveLength(0);
       });
 
       it("leaves a non-root delete exactly as it was: no pre-read, no snapshot", async () => {
@@ -1869,6 +2059,66 @@ describe("tool handler behavior", () => {
         expect(api.configDelete).not.toHaveBeenCalled();
       });
 
+      it("answers an UNCONFIRMED delete with the confirm refusal even when the probe fails", async () => {
+        // The probe only picks the wording of a refusal that happens anyway;
+        // a failed probe must not replace "re-run with confirm" with "could
+        // not check where...", which reads as though confirm would not help.
+        api.configByIdGet.mockResolvedValue(err(0, "Cannot connect to Caddy admin API"));
+
+        const result = await handler({ id: "my-route", action: "delete", subpath: "handle/0" });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toBe(
+          'Refusing to delete @id="my-route" subpath "handle/0" without confirm=true. Re-run with confirm:true to proceed.',
+        );
+        expect(api.configByIdDelete).not.toHaveBeenCalled();
+        expect(api.configDelete).not.toHaveBeenCalled();
+      });
+
+      it("refuses a confirmed root set when the snapshot read fails, writing nothing", async () => {
+        resolvesTo("/config");
+        api.configGet.mockResolvedValue(err(503, "admin restarting"));
+
+        const result = await handler({
+          id: "root",
+          action: "set",
+          value: replacement,
+          subpath: "",
+          mode: "overwrite",
+          confirm: true,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain("could not read the current config before replacing it");
+        expect(result.content[0].text).toContain("admin restarting");
+        expect(api.configPatch).not.toHaveBeenCalled();
+        expect(api.configByIdSet).not.toHaveBeenCalled();
+      });
+
+      it("writes nothing when the ETag is present but names no config path it can read", async () => {
+        // Distinct from a MISSING ETag: one arrived, but not in Caddy's
+        // `"<path> <hash>"` shape for an @id read (here the path does not end
+        // in "/@id"), so there is no resolved path to judge.
+        api.configByIdGet.mockResolvedValue({
+          ok: true,
+          status: 200,
+          data: "my-route",
+          etag: '"/config/apps abc"',
+        } as ApiResponse);
+
+        const set = await handler({ id: "my-route", action: "set", value: {}, subpath: "", mode: "overwrite" });
+        const del = await handler({ id: "my-route", action: "delete", subpath: "", confirm: true });
+
+        for (const result of [set, del]) {
+          expect(result.isError).toBe(true);
+          expect(result.content[0].text).toContain("carried an ETag this tool could not read a config path from");
+          expect(result.content[0].text).not.toContain("carried no ETag header");
+          expect(result.content[0].text).toContain("Nothing was changed");
+        }
+        expect(api.configByIdSet).not.toHaveBeenCalled();
+        expect(api.configByIdDelete).not.toHaveBeenCalled();
+      });
+
       it("writes nothing when the resolution carries no ETag, naming every cause of that", async () => {
         // Caddy before 2.8.0 sends the ETag as a trailer (2.5.2-2.7.x) or not at
         // all, and a proxy can strip it: one signal, several causes.
@@ -1911,6 +2161,23 @@ describe("tool handler behavior", () => {
         expect(api.configPut).not.toHaveBeenCalled();
         expect(api.configDelete).not.toHaveBeenCalled();
       });
+    });
+
+    it("accepts dotted @ids and refuses all-dot ones, by the same rule caddy_add_route writes them under", async () => {
+      // caddy_add_route can tag a route "api.v2"; under the old ^[\w-]{1,128}$
+      // rule this tool could never address it.
+      const { z } = await import("zod");
+      const mockServer = { tool: vi.fn(), resource: vi.fn() };
+      const { registerConfigTools } = await import("../tools/config.js");
+      registerConfigTools(mockServer as any);
+      const shape = mockServer.tool.mock.calls.find((c: any[]) => c[0] === "caddy_config_by_id")?.[2];
+      const id = z.object(shape).shape.id;
+      for (const ok of ["api.v2", "my-route", "a", ".hidden", "x.", "a".repeat(128)]) {
+        expect(id.safeParse(ok).success, ok).toBe(true);
+      }
+      for (const bad of [".", "..", "...", "a/b", "", "has space", "a".repeat(129)]) {
+        expect(id.safeParse(bad).success, bad).toBe(false);
+      }
     });
 
     it("calls configByIdGet for get action", async () => {
@@ -2637,8 +2904,34 @@ describe("tool handler behavior", () => {
 
       expect(result.content).toHaveLength(2);
       expect(result.content[0].text).toContain("Warnings:");
-      expect(result.content[0].text).toContain("tls: deprecated option");
+      expect(result.content[0].text).toContain("  - (tls): deprecated option");
       expect(result.content[1].text).toContain('"apps"');
+    });
+
+    it("prints a warning as Caddy does: file:line, the directive only when sent, never 'unknown'", async () => {
+      // The same rendering caddy_load gives its adapter warnings. The common
+      // "input is not formatted" warning carries file and line but no
+      // directive; it used to print as "unknown: ..." with its location lost.
+      api.adapt.mockResolvedValue(
+        ok({
+          result: { apps: {} },
+          warnings: [
+            { file: "Caddyfile", line: 2, message: "Caddyfile input is not formatted" },
+            { file: "Caddyfile", line: 7, directive: "tls", message: "deprecated option" },
+            { message: "bare message" },
+          ],
+        }),
+      );
+
+      const result = await handler({ config: "example.com { }", adapter: "caddyfile" });
+
+      expect(result.content[0].text).toBe(
+        "Warnings:\n" +
+          "  - Caddyfile:2: Caddyfile input is not formatted\n" +
+          "  - Caddyfile:7 (tls): deprecated option\n" +
+          "  - bare message",
+      );
+      expect(result.content[0].text).not.toContain("unknown");
     });
 
     it("returns only result when no warnings", async () => {
@@ -3059,10 +3352,70 @@ describe("tool handler behavior", () => {
         // With nothing left it returns false for the empty set (server.go:557),
         // which autohttps.go:125-132 reads as "no port other than http_port" and
         // disables automatic HTTPS. So the honest label is HTTP-only, NOT the
-        // "off (no host matchers)" a port-0 fallback would produce.
+        // "off (no host matchers)" a port-0 fallback would produce. (App.Validate,
+        // app.go:392-400, refuses these on load, so this is a reading of a config
+        // Caddy will not run -- unlike a placeholder port, tested below.)
         const text = await statusFor(withServers({ srv0: { listen: [addr], routes: [] } }));
         expect(text).toContain("TLS: off (HTTP only)");
+        expect(text).not.toContain("placeholder");
         expect(text).not.toContain("off (no host matchers)");
+      });
+
+      it("labels a placeholder-only listen port HTTP-only, as Caddy's raw-string auto-HTTPS pass does", async () => {
+        // automaticHTTPSPhase1 runs (app.go:200) BEFORE Provision replaces the
+        // placeholders in srv.Listen (app.go:290-296), so it cannot parse
+        // ":{env.HTTPS_PORT}" and skips it. Verified against Caddy 2.11.4: listen
+        // [":{env.TPORT}"] with TPORT=38443 and a host matcher served plain HTTP
+        // and logged "listening only on the HTTP port"; [":38443"] served TLS.
+        const text = await statusFor(withServers({ srv0: { listen: [":{env.HTTPS_PORT}"], routes: hostRoutes } }));
+        expect(text).toContain("TLS: off (HTTP only: automatic HTTPS skips a placeholder listen port)");
+      });
+
+      it("says per-listener TLS is unknown when policies meet a placeholder port", async () => {
+        // app.go:535 decides useTLS from the RESOLVED port. Verified against
+        // 2.11.4 with policies [{}] and http_port 38080: TPORT=38080 served plain
+        // HTTP and TPORT=38444 served TLS, while GET /config showed the same raw
+        // [":{env.TPORT}"] both times -- so the stored config cannot say which.
+        const text = await statusFor(
+          withServers({ srv0: { listen: [":{env.TPORT}"], routes: [], tls_connection_policies: [{}] } }),
+        );
+        expect(text).toContain(
+          "TLS: unknown (placeholder in listen; enabled except on a listener that resolves to the HTTP port)",
+        );
+      });
+
+      it.each([
+        [[":443", ":{env.EXTRA_PORT}"], "auto (HTTPS)"],
+        [["{env.ADDR}"], "auto (HTTPS: host matchers on a non-HTTP port)"],
+        [["tcp/:{env.P}", ":8443"], "auto (HTTPS: host matchers on a non-HTTP port)"],
+      ])("marks an automatic-HTTPS label unknown per listener with a placeholder port (%j)", async (listen, label) => {
+        // The automatic decision itself is exact (raw strings, as Caddy reads
+        // them); only which socket ends up on http_port is not.
+        const text = await statusFor(withServers({ srv0: { listen, routes: hostRoutes } }));
+        expect(text).toContain(
+          `TLS: unknown (placeholder in listen; ${label} except on a listener that resolves to the HTTP port)`,
+        );
+      });
+
+      it("keeps the exact label when the placeholder is only in the host", async () => {
+        // Caddyfile `bind {env.HOST}` adapts to "{env.HOST}:443": the port is
+        // literal, so both halves of the decision read it the same way.
+        const text = await statusFor(withServers({ srv0: { listen: ["{env.HOST}:443"], routes: [] } }));
+        expect(text).toContain("TLS: auto (HTTPS)");
+        expect(text).not.toContain("placeholder");
+      });
+
+      it.each([
+        ["an empty listen array", { listen: [], routes: hostRoutes }],
+        ["no listen key", { routes: hostRoutes }],
+      ])("says a server with %s binds nothing and makes no TLS claim", async (_name, srv) => {
+        // The JSON http app has no default listen address: Start opens one
+        // listener per entry (app.go:509), so zero entries is zero sockets.
+        // Verified against 2.11.4: such a server logged "server running" with no
+        // address and nothing answered on :80, :443, :2015 or :8080.
+        const text = await statusFor(withServers({ srv0: srv }));
+        expect(text).toContain('Server "srv0": 1 route(s), listen: none, TLS: n/a (no listeners)');
+        expect(text).not.toContain("default");
       });
 
       it("honours a non-default http_port / https_port from the app config", async () => {
@@ -3113,7 +3466,7 @@ describe("tool handler behavior", () => {
       expect(result.content[0].text).toContain("ACME email: ops@example.com");
     });
 
-    it("does not show ACME email when [0][0] is absent but later policies/issuers have one", async () => {
+    it("points at caddy_tls status when [0][0] has no email but a later policy/issuer does", async () => {
       api.configGet.mockResolvedValue(
         ok({
           apps: {
@@ -3133,9 +3486,54 @@ describe("tool handler behavior", () => {
 
       const result = await handler({});
       const text = result.content[0].text;
-      expect(text).not.toContain("ACME email");
+      // Still never prints an address set_email would not update ([0][0] is
+      // what it writes), but no longer reads as "no ACME email anywhere".
+      expect(text).toContain(
+        "ACME email: not on policies[0].issuers[0], but another issuer sets one (see caddy_tls status)",
+      );
       expect(text).not.toContain("second@example.com");
       expect(text).not.toContain("other-policy@example.com");
+    });
+
+    it("finds an email on a later POLICY when policies[0] has none", async () => {
+      api.configGet.mockResolvedValue(
+        ok({
+          apps: {
+            tls: {
+              automation: {
+                policies: [
+                  { issuers: [{ module: "internal" }] },
+                  { subjects: ["example.com"], issuers: [{ module: "acme", email: "ops@example.com" }] },
+                ],
+              },
+            },
+          },
+        }),
+      );
+
+      const text = (await handler({})).content[0].text;
+      expect(text).toContain("ACME email: not on policies[0].issuers[0]");
+      expect(text).not.toContain("ops@example.com");
+    });
+
+    it("prints no ACME email line when no issuer has one", async () => {
+      api.configGet.mockResolvedValue(
+        ok({ apps: { tls: { automation: { policies: [{ issuers: [{ module: "acme" }] }, { issuers: [] }] } } } }),
+      );
+
+      expect((await handler({})).content[0].text).not.toContain("ACME email");
+    });
+
+    it.each([
+      ["a string", "srv0", "string"],
+      ["an array", [{ listen: [":443"] }], "array"],
+    ])("says apps/http/servers is malformed when it is %s, instead of listing its keys", async (_n, servers, got) => {
+      // Object.keys("srv0") is ["0","1","2","3"]: four bogus servers.
+      api.configGet.mockResolvedValue(ok({ apps: { http: { servers } } }));
+
+      const text = (await handler({})).content[0].text;
+      expect(text).toContain(`apps/http/servers is not an object (got ${got})`);
+      expect(text).not.toContain('Server "0"');
     });
 
     it("renders a NULL config body as running with no servers", async () => {
@@ -3284,9 +3682,19 @@ describe("tool handler behavior", () => {
 
       expect(result.isError).toBeFalsy();
       expect(text).toContain("good: 1 route(s), listen: :443");
-      expect(text).toContain("broken: 0 route(s), listen: default");
-      expect(text).toContain("alsoBroken: 0 route(s), listen: default");
-      expect(text).toContain("arrayish: 0 route(s), listen: default");
+      expect(text).toContain("broken: 0 route(s), listen: none, TLS: n/a (no listeners)");
+      expect(text).toContain("alsoBroken: 0 route(s), listen: none, TLS: n/a (no listeners)");
+      expect(text).toContain("arrayish: 0 route(s), listen: none, TLS: n/a (no listeners)");
+    });
+
+    it.each([
+      ["a string", "srv0", "string"],
+      ["an array", [{ listen: [":443"] }], "array"],
+    ])("says the servers value is malformed when it is %s, instead of listing its keys", async (_n, servers, got) => {
+      api.configGet.mockResolvedValue(ok(servers));
+
+      const result = await handler({});
+      expect(result.content[0].text).toBe(`apps/http/servers is not an object (got ${got})`);
     });
 
     it("reports no servers when the servers key resolves to NULL", async () => {
@@ -3361,6 +3769,34 @@ describe("tool handler behavior", () => {
       expect(result.isError).toBeFalsy();
       // No lines kept: "OK" read as success with nothing to say.
       expect(result.content[0].text).toBe('No metrics matched filter "no_such_metric_anywhere"');
+    });
+
+    it("filter with no matches on an OpenMetrics body says so instead of a bare '# EOF'", async () => {
+      // The filter keeps `# EOF` unconditionally, so on an OpenMetrics body a
+      // filter that matched nothing left exactly that line, and the old
+      // `text.trim() === ""` emptiness test never fired.
+      api.getMetrics.mockResolvedValue(ok(`${sampleMetrics}\n# EOF\n`));
+
+      const result = await handler({ filter: "no_such_metric_anywhere" });
+
+      expect(result.content[0].text).toBe('No metrics matched filter "no_such_metric_anywhere"');
+    });
+
+    it("a filter that does match on an OpenMetrics body still keeps '# EOF'", async () => {
+      api.getMetrics.mockResolvedValue(ok(`${sampleMetrics}\n# EOF\n`));
+
+      const text = (await handler({ filter: "go_goroutines" })).content[0].text;
+
+      expect(text).toContain("go_goroutines 23");
+      expect(text.trimEnd().endsWith("# EOF")).toBe(true);
+    });
+
+    it("treats a body of only '# EOF' as empty", async () => {
+      api.getMetrics.mockResolvedValue(ok("# EOF\n"));
+
+      const result = await handler({});
+
+      expect(result.content[0].text).toBe("Caddy returned an empty metrics body");
     });
 
     it("max_lines truncation produces the expected trailing line with the correct dropped count", async () => {
@@ -3606,14 +4042,17 @@ describe("tool handler behavior", () => {
       expect(api.loadConfig).toHaveBeenCalledWith("example.com { }", "text/caddyfile");
     });
 
-    it("returns a non-error result on a successful load", async () => {
-      api.configGet.mockResolvedValue(ok({ apps: { http: {} } }));
-      api.loadConfig.mockResolvedValue(ok());
-
-      const result = await handler({ config: { apps: {} }, format: "json", confirm: true });
-
-      expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toBeDefined();
+    it("refuses a JSON object with format 'caddyfile', before the confirm gate, sending nothing", async () => {
+      // An object under text/caddyfile reaches Caddy as text it cannot adapt,
+      // and the adapter error never names the real mistake.
+      for (const confirm of [true, false]) {
+        const result = await handler({ config: { apps: {} }, format: "caddyfile", confirm });
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain("format 'caddyfile' takes the Caddyfile text as a string");
+        expect(result.content[0].text).not.toContain("confirm=true");
+      }
+      expect(api.configGet).not.toHaveBeenCalled();
+      expect(api.loadConfig).not.toHaveBeenCalled();
     });
 
     it("says where the admin endpoint went after a JSON load, as a root caddy_config_set does", async () => {
@@ -3660,15 +4099,64 @@ describe("tool handler behavior", () => {
       expect(result.content[0].text).toContain("admin.disabled");
     });
 
-    it("adds no admin note when nothing moved, nor for a Caddyfile, whose adapted admin.listen it cannot see", async () => {
+    it("adds no admin note when nothing moved", async () => {
       api.loadConfig.mockResolvedValue(ok());
       api.configGet.mockResolvedValue(ok({ apps: {} }));
-      expect((await handler({ config: { apps: {} }, format: "json", confirm: true })).content[0].text).toBe("OK");
-      // A Caddyfile string is not a config object: judging it as one would claim
-      // the new config "sets none" whatever its global admin option says.
-      api.configGet.mockResolvedValue(ok({ admin: { listen: "localhost:2020" }, apps: {} }));
-      const result = await handler({ config: "example.com { }", format: "caddyfile", confirm: true });
+      const result = await handler({ config: { apps: {} }, format: "json", confirm: true });
+      expect(result.isError).toBeFalsy();
       expect(result.content[0].text).toBe("OK");
+    });
+
+    it("gives a Caddyfile load only the half of the admin note it can see: the replaced config's", async () => {
+      // A Caddyfile is adapted inside Caddy, so its admin address is unknown
+      // here; judging the string as a config object would claim it "sets
+      // none". But a replaced config that set admin.listen is known, and the
+      // endpoint moves unless the Caddyfile names the same address.
+      api.loadConfig.mockResolvedValue(ok());
+      api.configGet.mockResolvedValue(ok({ admin: { listen: "localhost:2020" }, apps: {} }));
+      const moved = await handler({ config: "example.com { }", format: "caddyfile", confirm: true });
+      const text = moved.content[0].text;
+      expect(text.startsWith("OK\n\n")).toBe(true);
+      expect(text).toContain('The replaced config set admin.listen to "localhost:2020"');
+      expect(text).toContain("caddy_adapt");
+      expect(text).toContain("CADDY_ADMIN_URL (http://localhost:2019)");
+      expect(text).not.toContain("sets none");
+
+      // Nothing set on the replaced side: nothing this client can see moved.
+      api.configGet.mockResolvedValue(ok({ admin: { config: { persist: false } }, apps: {} }));
+      const quiet = await handler({ config: "example.com { }", format: "caddyfile", confirm: true });
+      expect(quiet.content[0].text).toBe("OK");
+    });
+
+    it("echoes the resolved CADDY_ADMIN_URL in the admin note, trimmed and without trailing slashes", async () => {
+      // The note names the URL requests actually go to (api.getBaseUrl), not
+      // the raw variable.
+      process.env.CADDY_ADMIN_URL = "  http://caddy.internal:2020/  ";
+      api.loadConfig.mockResolvedValue(ok());
+      api.configGet.mockResolvedValue(ok({ admin: { listen: "localhost:2020" }, apps: {} }));
+      const result = await handler({ config: { apps: {} }, format: "json", confirm: true });
+      expect(result.content[0].text).toContain("CADDY_ADMIN_URL (http://caddy.internal:2020) may no longer reach it");
+    });
+
+    it("does not push a duplicate snapshot when the same config is loaded again", async () => {
+      // idempotentHint:true. A repeat load's prior config IS the config the
+      // last load installed; pushing it each time would let ten identical
+      // loads flush every older rollback target out of the ring.
+      const { saveSnapshot, listSnapshots } = await import("../snapshots.js");
+      const rollbackTarget = { apps: { generation: "old" } };
+      const loaded = { apps: { generation: "new" } };
+      saveSnapshot(rollbackTarget, "caddy_load");
+      api.loadConfig.mockResolvedValue(ok());
+
+      api.configGet.mockResolvedValue(ok(rollbackTarget));
+      await handler({ config: loaded, format: "json", confirm: true });
+      // The first load's prior config equals snapshot [0] already: no push.
+      expect(listSnapshots()).toHaveLength(1);
+
+      api.configGet.mockResolvedValue(ok(loaded));
+      for (let i = 0; i < 12; i++) await handler({ config: loaded, format: "json", confirm: true });
+      // One push for the first time `loaded` was the prior config, none after.
+      expect(listSnapshots().map((s) => s.config)).toEqual([loaded, rollbackTarget]);
     });
 
     it("snapshots the current config after a successful load", async () => {
@@ -3685,12 +4173,18 @@ describe("tool handler behavior", () => {
       expect(snaps[0].config).toEqual(prior);
     });
 
-    it("does not snapshot when the prior GET fails", async () => {
+    it("refuses to load when the prior GET fails, sending nothing", async () => {
+      // The confirm text promised a snapshot; without the read there is none,
+      // and the replaced config would be recorded nowhere.
       api.configGet.mockResolvedValue(err(500, "down"));
-      api.loadConfig.mockResolvedValue(ok());
 
-      await handler({ config: { apps: {} }, format: "json", confirm: true });
+      const result = await handler({ config: { apps: {} }, format: "json", confirm: true });
 
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("could not read the current config before loading the new one");
+      expect(result.content[0].text).toContain("Nothing was changed");
+      expect(result.content[0].text).toContain("down");
+      expect(api.loadConfig).not.toHaveBeenCalled();
       const { listSnapshots } = await import("../snapshots.js");
       expect(listSnapshots()).toHaveLength(0);
     });
@@ -3761,14 +4255,33 @@ describe("tool handler behavior", () => {
         expect(snaps[0].config).toEqual(prior);
       });
 
-      it("claims no snapshot when the pre-load read failed", async () => {
-        api.configGet.mockResolvedValue(err(503, "down"));
+      it("carries the admin note on a timed-out load, as a timed-out root write does", async () => {
+        // caddy_load used to drop it: only the snapshot sentence was added.
+        api.configGet.mockResolvedValue(ok({ admin: { listen: "localhost:2020" }, apps: {} }));
         api.loadConfig.mockResolvedValue(timedOut);
 
-        const result = await handler({ config: { apps: {} }, format: "json", confirm: true });
+        const json = await handler({ config: { admin: { disabled: true } }, format: "json", confirm: true });
+        expect(json.content[0].text).toContain("kept anyway, as snapshot [0] (trigger=caddy_load)");
+        expect(json.content[0].text).toContain("If the load applied: The new config sets admin.disabled");
+        expect(json.content[0].text).toContain("If it did not apply, that snapshot is simply");
 
-        expect(result.isError).toBe(true);
+        const caddyfile = await handler({ config: "example.com { }", format: "caddyfile", confirm: true });
+        expect(caddyfile.content[0].text).toContain(
+          'If the load applied: The replaced config set admin.listen to "localhost:2020"',
+        );
+      });
+
+      it("adds the admin note alone when the deadline fired and nothing could be kept", async () => {
+        // A config-less instance (`null`): nothing to snapshot, but a value
+        // that disables the admin endpoint is knowable from the value alone.
+        api.configGet.mockResolvedValue(ok(null));
+        api.loadConfig.mockResolvedValue(timedOut);
+
+        const result = await handler({ config: { admin: { disabled: true } }, format: "json", confirm: true });
+
+        expect(result.content[0].text).toContain("If the load applied: The new config sets admin.disabled");
         expect(result.content[0].text).not.toContain("kept anyway");
+        expect(result.content[0].text).not.toContain("that snapshot is simply");
         const { listSnapshots } = await import("../snapshots.js");
         expect(listSnapshots()).toHaveLength(0);
       });
@@ -4102,19 +4615,18 @@ describe("tool handler behavior", () => {
         expect(listSnapshots().map((s) => s.config)).not.toContainEqual(oldest);
       });
 
-      it("keeps nothing, and claims nothing, when the pre-revert read failed", async () => {
-        const { saveSnapshot, listSnapshots } = await import("../snapshots.js");
-        saveSnapshot({ apps: { intended: true } }, "caddy_load");
-
-        api.configGet.mockResolvedValue(err(0, "fetch failed"));
+      it("carries the admin note on a timed-out revert, as a timed-out root write does", async () => {
+        // caddy_revert used to drop it: only the index-shift sentence was added.
+        const { saveSnapshot } = await import("../snapshots.js");
+        saveSnapshot({ admin: { listen: "localhost:2021" }, apps: {} }, "caddy_load");
+        api.configGet.mockResolvedValue(ok({ apps: { current: true } }));
         api.loadConfig.mockResolvedValue(timedOut);
 
         const result = await handler({ action: "apply", index: 0, confirm: true });
 
-        expect(result.isError).toBe(true);
-        expect(result.content[0].text).not.toContain("kept anyway");
-        expect(listSnapshots()).toHaveLength(1);
-        expect(listSnapshots()[0].trigger).toBe("caddy_load");
+        const text = result.content[0].text;
+        expect(text).toContain("the snapshot you asked to apply is now [1]");
+        expect(text).toContain('If the revert applied: The new config sets admin.listen to "localhost:2021"');
       });
     });
 
@@ -4144,12 +4656,13 @@ describe("tool handler behavior", () => {
       expect(listSnapshots()).toHaveLength(0);
     });
 
-    it("apply succeeds when the PRE-revert read fails, pushing no rollback-forward snapshot", async () => {
-      // Realistic rather than defensive: Caddy restarts its admin listener on
-      // every /load, so the read that precedes a revert can legitimately fail.
-      // The load is what decides success, and a config that was never read
-      // cannot be pushed as a rollback-forward target -- so the ring still
-      // holds exactly the one snapshot the operator was reverting to.
+    it("apply still reverts when the PRE-revert read fails, and says nothing was captured", async () => {
+      // The one whole-config change that does NOT refuse on a failed pre-read:
+      // the read can fail while Caddy restarts its admin listener, which is
+      // exactly when an operator reaches for a rollback. The load is what
+      // decides success, and a config that was never read cannot be pushed as a
+      // roll-forward target -- so the ring still holds exactly the one snapshot
+      // the operator was reverting to.
       const { saveSnapshot, listSnapshots } = await import("../snapshots.js");
       const target = { apps: { intended: true } };
       saveSnapshot(target, "caddy_load");
@@ -4160,21 +4673,81 @@ describe("tool handler behavior", () => {
       const result = await handler({ action: "apply", index: 0, confirm: true });
 
       expect(result.isError).toBeFalsy();
-      expect(result.content[0].text).toContain("Reverted to snapshot [0]");
-      // The success message must SAY the safety net was skipped. Reporting a
-      // bare success here would leave the operator believing they can undo this
-      // revert, at the one moment they cannot -- the config just replaced went
-      // unrecorded, so there is nothing to go back to.
-      expect(result.content[0].text).toContain("no roll-forward snapshot was captured");
-      expect(result.content[0].text).toContain("cannot be rolled back to the config it replaced");
-      // The READ FAILED here, so the warning must say so -- and must not use the
-      // wording reserved for a read that succeeded with a non-object body.
-      expect(result.content[0].text).toContain("could not be read");
-      expect(result.content[0].text).not.toContain("empty or not a JSON object");
+      expect(api.loadConfig).toHaveBeenCalledWith(target, "application/json");
+      const text = result.content[0].text;
+      expect(text).toContain("Reverted to snapshot [0]");
+      // The success message must SAY the safety net was skipped, and blame the
+      // read -- not the wording reserved for a read that succeeded with a
+      // non-object body.
+      expect(text).toContain(
+        "the pre-revert config could not be read, so no roll-forward snapshot was captured -- this revert cannot be rolled back to the config it replaced",
+      );
+      expect(text).not.toContain("empty or not a JSON object");
+      expect(text).not.toContain("is now snapshot [0]");
+      // The replaced config's admin.listen is unknown, so the note names both
+      // possibilities rather than staying silent.
+      expect(text).toContain(
+        "The replaced config could not be read, so this server cannot tell whether it set an admin.listen",
+      );
       const snaps = listSnapshots();
       expect(snaps).toHaveLength(1);
-      expect(snaps[0].trigger).toBe("caddy_load");
       expect(snaps[0].config).toEqual(target);
+    });
+
+    it("apply with an unread prior config still reports a snapshot's own admin.listen", async () => {
+      // The applied snapshot's admin block IS known, so an explicit listen is
+      // named outright instead of the both-ways hedge.
+      const { saveSnapshot } = await import("../snapshots.js");
+      saveSnapshot({ admin: { listen: "localhost:2020" }, apps: {} }, "caddy_load");
+
+      api.configGet.mockResolvedValue(err(0, "fetch failed"));
+      api.loadConfig.mockResolvedValue(ok());
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('The new config sets admin.listen to "localhost:2020"');
+      expect(result.content[0].text).not.toContain("cannot tell whether it set an admin.listen");
+    });
+
+    it("apply that times out after an unread pre-read keeps no snapshot but still says where the endpoint may be", async () => {
+      const { saveSnapshot, listSnapshots } = await import("../snapshots.js");
+      saveSnapshot({ apps: { intended: true } }, "caddy_load");
+
+      api.configGet.mockResolvedValue(err(0, "fetch failed"));
+      api.loadConfig.mockResolvedValue({ ...err(0, "timed out after 55000ms"), outcomeUnknown: true });
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("If the revert applied: The replaced config could not be read");
+      expect(result.content[0].text).not.toContain("kept anyway");
+      expect(listSnapshots()).toHaveLength(1);
+    });
+
+    it("apply names the reverted-to snapshot's NEW index, and that apply 0 undoes the revert", async () => {
+      // The roll-forward snapshot becomes [0] and pushes everything down one:
+      // `apply 0` straight afterwards restores the config the revert replaced,
+      // and the target the operator just applied now lives one index deeper.
+      const { saveSnapshot, listSnapshots } = await import("../snapshots.js");
+      const target = { apps: { intended: true } };
+      const current = { apps: { current: true } };
+      saveSnapshot({ apps: { newer: true } }, "manual");
+      saveSnapshot(target, "caddy_load");
+      saveSnapshot({ apps: { newest: true } }, "manual");
+      api.configGet.mockResolvedValue(ok(current));
+      api.loadConfig.mockResolvedValue(ok());
+
+      const result = await handler({ action: "apply", index: 1, confirm: true });
+
+      const text = result.content[0].text;
+      expect(text).toContain("Reverted to snapshot [1]");
+      expect(text).toContain("The config it replaced is now snapshot [0] (trigger=caddy_revert)");
+      expect(text).toContain('caddy_revert { action: "apply", index: 0, confirm: true } undoes this revert');
+      expect(text).toContain("the one just applied is now [2]");
+      // The indexes the message names are the ones the ring really holds.
+      expect(listSnapshots()[0].config).toEqual(current);
+      expect(listSnapshots()[2].config).toEqual(target);
     });
 
     it.each([
@@ -4319,16 +4892,89 @@ describe("tool handler behavior", () => {
     });
 
     it("deletes by index on named server", async () => {
-      api.configGet.mockResolvedValue(
-        ok([
-          { match: [], handle: [] },
-          { match: [], handle: [] },
-        ]),
+      const routes = [
+        { match: [], handle: [] },
+        { match: [], handle: [] },
+      ];
+      api.configGet.mockImplementation(async (path: string) =>
+        path.endsWith("/routes") ? ok(routes) : ok(routes[Number(path.split("/").pop())]),
       );
       api.configDelete.mockResolvedValue(ok({}));
       const result = await handler({ index: 1, server: "srv0", confirm: true });
       expect(result.isError).toBeFalsy();
       expect(api.configDelete).toHaveBeenCalledWith("apps/http/servers/srv0/routes/1");
+    });
+
+    it("by index, reads the exact route path right before the DELETE so the DELETE carries If-Match", async () => {
+      // api.ts caches ETags per exact path: the list read arms `.../routes`, not
+      // `.../routes/1`, so a DELETE straight after it went out with no If-Match
+      // and a concurrent reorder removed whichever route had moved into slot 1.
+      // The per-index GET must be the LAST read before the DELETE, at the SAME path.
+      const routes = [
+        { "@id": "a", handle: [{ handler: "static_response" }] },
+        { "@id": "b", handle: [{ handler: "file_server" }] },
+      ];
+      const order: string[] = [];
+      api.configGet.mockImplementation(async (path: string) => {
+        order.push(`GET ${path}`);
+        return path.endsWith("/routes") ? ok(routes) : ok({ handle: [{ handler: "file_server" }], "@id": "b" });
+      });
+      api.configDelete.mockImplementation(async (path: string) => {
+        order.push(`DELETE ${path}`);
+        return ok();
+      });
+
+      const result = await handler({ index: 1, server: "prod.1", confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      // Key order differs between the two reads; that is still the same route.
+      expect(order).toEqual([
+        "GET apps/http/servers/prod.1/routes",
+        "GET apps/http/servers/prod.1/routes/1",
+        "DELETE apps/http/servers/prod.1/routes/1",
+      ]);
+    });
+
+    it("by index, refuses when the slot no longer holds the route the list read showed", async () => {
+      // Something inserted or reordered between the two reads: deleting now
+      // would remove a route the caller never saw at that index.
+      api.configGet.mockImplementation(async (path: string) =>
+        path.endsWith("/routes")
+          ? ok([
+              { "@id": "a", handle: [] },
+              { "@id": "b", handle: [] },
+            ])
+          : ok({ "@id": "inserted", handle: [] }),
+      );
+
+      const result = await handler({ index: 1, server: "srv0", confirm: true });
+
+      expect(api.configDelete).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("changed while this call was running");
+      expect(result.content[0].text).toContain("nothing was removed");
+    });
+
+    it("by index, surfaces a failing per-route read without deleting", async () => {
+      api.configGet.mockImplementation(async (path: string) =>
+        path.endsWith("/routes") ? ok([{ handle: [] }]) : err(0, "Cannot connect to Caddy admin API"),
+      );
+
+      const result = await handler({ index: 0, server: "srv0", confirm: true });
+
+      expect(api.configDelete).not.toHaveBeenCalled();
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Cannot connect");
+    });
+
+    it("errors for a missing target even without confirm, before naming an undefined route", async () => {
+      // The both-absent check runs on the confirm=false path too, so the refusal
+      // never reads "Refusing to remove route undefined".
+      const result = await handler({ server: "srv0", confirm: false });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toBe("Error: must provide either id or index");
+      expect(api.configGet).not.toHaveBeenCalled();
     });
 
     it("names an INDEX target in the confirm=false refusal", async () => {
@@ -4521,6 +5167,68 @@ describe("tool handler behavior", () => {
       const [path, body] = api.configPost.mock.calls[0];
       expect(path).toBe("apps/http/servers/srv0/routes");
       expect(body.terminal).toBe(true);
+      // Absent options are left out, not written as empty values.
+      expect("@id" in body).toBe(false);
+      expect("group" in body).toBe(false);
+    });
+
+    it("writes an optional id as the route's @id and an optional group", async () => {
+      api.configPost.mockResolvedValue(ok());
+
+      const result = await handler({
+        match: [{ host: ["x.local"] }],
+        handle: [{ handler: "file_server" }],
+        server: "srv0",
+        terminal: true,
+        id: "api.v2",
+        group: "site-x",
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(api.configPost).toHaveBeenCalledWith("apps/http/servers/srv0/routes", {
+        "@id": "api.v2",
+        group: "site-x",
+        match: [{ host: ["x.local"] }],
+        handle: [{ handler: "file_server" }],
+        terminal: true,
+      });
+    });
+
+    it("accepts dotted server names and @ids, and refuses all-dot ones", async () => {
+      // `prod.1` / `api.v2` are valid Caddy names that caddy_list_routes shows;
+      // the old ^[\w-]{1,128}$ rule left them unreachable. "." / ".." / "..."
+      // are traversal or Caddy-special segments, never keys, and "/" would split
+      // the one path segment each name is interpolated as.
+      const { z } = await import("zod");
+      const schema = z.object(shape);
+      const base = { match: [], handle: [] };
+      for (const name of ["prod.1", "api.v2", "a", "srv-0_x", ".hidden", "x."]) {
+        expect(schema.safeParse({ ...base, server: name, id: name }).success, name).toBe(true);
+      }
+      for (const name of [".", "..", "...", "a/b", "", "has space", "x".repeat(129)]) {
+        expect(schema.safeParse({ ...base, server: name }).success, `server ${name}`).toBe(false);
+        expect(schema.safeParse({ ...base, id: name }).success, `id ${name}`).toBe(false);
+      }
+    });
+
+    it("creates the routes array on a routeless server instead of failing", async () => {
+      // {"listen": [":80"]} is a valid server. POST appends only to an existing
+      // array; on an absent key it sets `routes` to the route OBJECT, which
+      // Caddy cannot decode and rolls back. The tool then PUTs [route].
+      api.configPost.mockResolvedValue(
+        err(
+          400,
+          "loading new config: loading http app module: provision http: json: cannot unmarshal object into Go struct field Server.routes of type caddyhttp.RouteList",
+        ),
+      );
+      api.configPut.mockResolvedValue(ok());
+      const route = { match: [{ host: ["x.local"] }], handle: [{ handler: "file_server" }], terminal: true };
+
+      const result = await handler({ ...route, server: "bare" });
+
+      expect(result.isError).toBeFalsy();
+      expect(api.configPost).toHaveBeenCalledTimes(1);
+      expect(api.configPut).toHaveBeenCalledWith("apps/http/servers/bare/routes", [route]);
     });
   });
 
@@ -4550,6 +5258,23 @@ describe("tool handler behavior", () => {
       expect(api.getPkiCertificates).toHaveBeenCalledWith("local");
       expect(api.getPki).not.toHaveBeenCalled();
       expect(result.content[0].text).toContain("PEM");
+    });
+
+    it("accepts dotted CA ids and refuses all-dot ones (shared NAME_PATTERN)", async () => {
+      // A CA id is a map key under apps/pki/certificate_authorities, so "corp.v2"
+      // is reachable now; "." / ".." would be traversal segments in /pki/ca/<id>.
+      const mockServer = { tool: vi.fn(), resource: vi.fn() };
+      const { registerOperationalTools } = await import("../tools/operational.js");
+      registerOperationalTools(mockServer as any);
+      const call = mockServer.tool.mock.calls.find((c: unknown[]) => c[0] === "caddy_pki");
+      const { z } = await import("zod");
+      const schema = z.object(call?.[2]);
+      for (const ca of ["local", "corp.v2", "intermediate-1", ".hidden"]) {
+        expect(schema.safeParse({ ca }).success, ca).toBe(true);
+      }
+      for (const ca of [".", "..", "...", "a/b", "", "has space", "x".repeat(129)]) {
+        expect(schema.safeParse({ ca }).success, ca).toBe(false);
+      }
     });
   });
 
@@ -4635,11 +5360,12 @@ describe("tool handler behavior", () => {
     it("surfaces the api error when the index-path delete fails after bounds-checking passes", async () => {
       // Bounds checks are well covered; the delete itself failing is not. This
       // stops a regression that reports "Route N removed" on a failed delete.
-      api.configGet.mockResolvedValue(
-        ok([
-          { match: [], handle: [] },
-          { match: [], handle: [] },
-        ]),
+      const routes = [
+        { match: [], handle: [] },
+        { match: [], handle: [] },
+      ];
+      api.configGet.mockImplementation(async (path: string) =>
+        path.endsWith("/routes") ? ok(routes) : ok(routes[Number(path.split("/").pop())]),
       );
       api.configDelete.mockResolvedValue(err(409, "config modified concurrently"));
 
@@ -4672,6 +5398,37 @@ describe("tool handler behavior", () => {
       const { registerRouteTools } = await import("../tools/routes.js");
       registerRouteTools(mockServer as any);
       handler = getToolHandler(mockServer, "caddy_list_routes");
+    });
+
+    it("caps each summary line: long host lists, long expressions, and the line as a whole", async () => {
+      // The summary capped the LINE COUNT at 500 but not line length, so one
+      // route fronting thousands of hosts rendered as a megabyte line.
+      const hosts = Array.from({ length: 2000 }, (_, i) => `h${i}.example.com`);
+      const expr = `{http.request.uri.path}.startsWith('/${"x".repeat(500)}')`;
+      const manySets = Array.from({ length: 200 }, (_, i) => ({ path: [`/p${i}`] }));
+      api.configGet.mockResolvedValue(
+        ok({
+          routes: [
+            { match: [{ host: hosts }], handle: [{ handler: "reverse_proxy", upstreams: [{ dial: "a:1" }] }] },
+            { match: [{ expression: expr }], handle: [{ handler: "file_server" }] },
+            { match: manySets, handle: [{ handler: "file_server" }] },
+          ],
+        }),
+      );
+
+      const result = await handler({ server: "srv0" });
+      const lines: string[] = result.content[0].text.split("\n");
+      const routeLines = lines.filter((l) => l.startsWith("  Route "));
+
+      expect(routeLines).toHaveLength(3);
+      expect(routeLines[0]).toContain(`host=[${hosts.slice(0, 5).join(",")},...(+1995 more)]`);
+      expect(routeLines[0]).toContain("reverse_proxy(a:1)");
+      expect(routeLines[1]).toContain(`expr(${expr.slice(0, 80)}...(+${expr.length - 80} chars))`);
+      // 200 matcher sets survive the per-list caps; the line cap catches them.
+      expect(routeLines[2]).toMatch(/\.\.\.\(\+\d+ chars\)$/);
+      for (const line of routeLines) expect(line.length).toBeLessThan(450);
+      // The JSON block still carries the full, uncut values.
+      expect(result.content[1].text).toContain("h1999.example.com");
     });
 
     it("renders protocol, client_ip, query, header, expression, and not matchers", async () => {
@@ -4874,8 +5631,10 @@ describe("tool handler behavior", () => {
 
       const text = (await handler({ config: "x", adapter: "caddyfile" })).content[0].text;
 
-      expect(text).toContain("unknown: numeric directive");
-      expect(text).toContain('tls: {"directive":"tls","message":{"nested":"object message"}}');
+      // Off-shape warnings print whole, as their JSON, rather than half-parsed.
+      expect(text).toContain('  - {"directive":42,"message":"numeric directive"}');
+      expect(text).toContain('  - {"directive":"tls","message":{"nested":"object message"}}');
+      expect(text).not.toContain("unknown");
     });
 
     it("treats a non-array warnings field as no warnings", async () => {
@@ -4887,7 +5646,7 @@ describe("tool handler behavior", () => {
       expect(result.content[0].text).toContain('"apps"');
     });
 
-    it("renders a non-object warning entry via the unknown fallback", async () => {
+    it("renders a non-object warning entry as its JSON", async () => {
       // formatWarning's defensive path: warnings array contains a primitive.
       api.adapt.mockResolvedValue(
         ok({
@@ -4896,9 +5655,7 @@ describe("tool handler behavior", () => {
         }),
       );
       const result = await handler({ config: "x", adapter: "caddyfile" });
-      expect(result.content[0].text).toContain("unknown:");
-      expect(result.content[0].text).toContain('"just a string"');
-      expect(result.content[0].text).toContain("42");
+      expect(result.content[0].text).toBe('Warnings:\n  - "just a string"\n  - 42');
     });
   });
 
@@ -5141,6 +5898,68 @@ describe("tool handler behavior", () => {
       expect((snaps[9]?.config as { i: number }).i).toBe(15);
     });
 
+    it("validates BEFORE taking the newest ten, so a bad file does not cost a valid one its slot", async () => {
+      // Hydrate used to cut to the ten newest NAMES and validate after: two
+      // invalid files among them came back as an 8-deep ring while older valid
+      // snapshots sat unread.
+      const { writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      for (let i = 0; i < 12; i++) {
+        writeFileSync(
+          join(tmp as string, `snapshot-17000000000${String(i).padStart(2, "0")}-manual.json`),
+          `{"i":${i}}`,
+          "utf-8",
+        );
+      }
+      // Newer than every valid one: a corrupt file and a non-object one.
+      writeFileSync(join(tmp as string, "snapshot-1700000000098-manual.json"), "{not json", "utf-8");
+      writeFileSync(join(tmp as string, "snapshot-1700000000099-manual.json"), "null", "utf-8");
+
+      vi.resetModules();
+      const snapshots = await import("../snapshots.js");
+      const snaps = snapshots.listSnapshots();
+      expect(snaps).toHaveLength(10);
+      expect((snaps[0]?.config as { i: number }).i).toBe(11);
+      expect((snaps[9]?.config as { i: number }).i).toBe(2);
+    });
+
+    it("prunes to the newest ten VALID snapshots: invalid files neither count nor push valid ones out", async () => {
+      // persist() used to prune by name, so newer invalid files counted toward
+      // the ten and older VALID snapshots were deleted in their place.
+      const { readdirSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const snapshots = await import("../snapshots.js");
+      snapshots.clearSnapshots();
+      for (let i = 0; i < 9; i++) snapshots.saveSnapshot({ generation: i }, "caddy_load");
+      // Two invalid files newer than all of those (timestamps far in the future).
+      writeFileSync(join(tmp as string, "snapshot-9999999999998-manual.json"), "{not json", "utf-8");
+      writeFileSync(join(tmp as string, "snapshot-9999999999999-manual.json"), '"str"', "utf-8");
+      // The tenth valid one: nothing valid may be pruned yet.
+      snapshots.saveSnapshot({ generation: 9 }, "caddy_load");
+
+      const files = () => readdirSync(tmp as string).filter((f) => f.endsWith(".json"));
+      // Ten valid, plus the two invalid ones left in place (not counted).
+      expect(files()).toHaveLength(12);
+
+      vi.resetModules();
+      const restarted = await import("../snapshots.js");
+      const configs = restarted.listSnapshots().map((s) => (s.config as { generation: number }).generation);
+      expect(configs).toEqual([9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+    });
+
+    it("deletes invalid files once ten newer valid snapshots sit in front of them", async () => {
+      const { existsSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const stale = join(tmp as string, "snapshot-1000000000000-manual.json");
+      writeFileSync(stale, "{not json", "utf-8");
+      const snapshots = await import("../snapshots.js");
+      snapshots.clearSnapshots();
+      for (let i = 0; i < 9; i++) snapshots.saveSnapshot({ generation: i }, "caddy_load");
+      expect(existsSync(stale)).toBe(true);
+      snapshots.saveSnapshot({ generation: 9 }, "caddy_load");
+      expect(existsSync(stale)).toBe(false);
+    });
+
     it("clearSnapshots empties the ring without repopulating from disk", async () => {
       const snapshots = await import("../snapshots.js");
       snapshots.clearSnapshots();
@@ -5177,12 +5996,12 @@ describe("tool handler behavior", () => {
   describe("resource handlers", () => {
     /** Capture and invoke a registered resource handler by name. */
     async function getResourceHandler(name: string) {
-      const mockServer = { tool: vi.fn(), resource: vi.fn() };
+      const mockServer = { tool: vi.fn(), registerResource: vi.fn() };
       const { registerResources } = await import("../resources.js");
       registerResources(mockServer as any);
-      const call = mockServer.resource.mock.calls.find((c: any[]) => c[0] === name);
+      const call = mockServer.registerResource.mock.calls.find((c: any[]) => c[0] === name);
       if (!call) throw new Error(`Resource "${name}" not registered`);
-      // server.resource signature is (name, uri, opts, handler) -- handler is last.
+      // server.registerResource signature is (name, uri, config, handler) -- handler is last.
       return call[call.length - 1] as () => Promise<any>;
     }
 
@@ -5192,6 +6011,22 @@ describe("tool handler behavior", () => {
       const result = await handler();
       expect(result.contents[0].mimeType).toBe("application/json");
       expect(() => JSON.parse(result.contents[0].text)).not.toThrow();
+    });
+
+    it("caddy://config: renders a config-less instance as null, not as an empty config", async () => {
+      // Caddy answers `null` when there is NO config (never loaded, or
+      // root-deleted). Rendering that as {} made it indistinguishable from a
+      // loaded config that happens to be empty.
+      api.configGet.mockResolvedValueOnce(ok(null));
+      let handler = await getResourceHandler("caddy-config");
+      let result = await handler();
+      expect(result.contents[0].mimeType).toBe("application/json");
+      expect(result.contents[0].text).toBe("null");
+
+      api.configGet.mockResolvedValueOnce(ok({}));
+      handler = await getResourceHandler("caddy-config");
+      result = await handler();
+      expect(result.contents[0].text).toBe("{}");
     });
 
     it("caddy://config: text/plain mimeType + Error: prefix on failure", async () => {
@@ -5243,10 +6078,10 @@ describe("tool handler behavior", () => {
     });
 
     it("caddy://servers: describes itself as raw config, not a summary", async () => {
-      const mockServer = { tool: vi.fn(), resource: vi.fn() };
+      const mockServer = { tool: vi.fn(), registerResource: vi.fn() };
       const { registerResources } = await import("../resources.js");
       registerResources(mockServer as any);
-      const call = mockServer.resource.mock.calls.find((c: any[]) => c[0] === "caddy-servers");
+      const call = mockServer.registerResource.mock.calls.find((c: any[]) => c[0] === "caddy-servers");
       const description = call?.[2]?.description as string;
 
       expect(description).toContain("Raw JSON config");

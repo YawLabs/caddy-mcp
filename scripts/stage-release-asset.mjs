@@ -73,7 +73,8 @@ mkdirSync(outDir, { recursive: true });
 rmSync(outAsset, { force: true });
 copyFileSync(builtExe, outAsset);
 // Preserve the executable bit on Unix (copyFileSync drops it) so the staged
-// asset is runnable for the CI smoke test and after download.
+// asset is runnable: by the `--version` check above on a re-stage, and by
+// users after download.
 if (!isWin) chmodSync(outAsset, 0o755);
 
 const hex = createHash("sha256").update(readFileSync(outAsset)).digest("hex");

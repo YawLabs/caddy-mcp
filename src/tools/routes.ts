@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { ApiResponse } from "../api.js";
 import * as api from "../api.js";
 import { formatResult } from "../format.js";
 
@@ -58,6 +59,46 @@ const ROUTES_JSON_MAX_CHARS = 20000;
 const ROUTES_SUMMARY_MAX = 500;
 
 /**
+ * Max characters of ONE caddy_list_routes summary line. ROUTES_SUMMARY_MAX caps
+ * the line count, but a single route can still carry thousands of hosts, a
+ * multi-kilobyte CEL expression, or hundreds of matcher sets -- so each list
+ * inside a line is shortened first (SUMMARY_LIST_MAX, SUMMARY_TEXT_MAX), and the
+ * assembled line is then hard-capped here.
+ */
+const ROUTE_LINE_MAX_CHARS = 400;
+
+/** Max entries shown from one list (hosts, paths, upstreams, ...) in a summary line. */
+const SUMMARY_LIST_MAX = 5;
+
+/** Max characters shown of one free-text value (a CEL expression) in a summary line. */
+const SUMMARY_TEXT_MAX = 80;
+
+/** Matcher keys the summary renders by name; anything else is listed as `<key>=...`. */
+const KNOWN_MATCHERS = new Set([
+  "host",
+  "path",
+  "method",
+  "protocol",
+  "remote_ip",
+  "client_ip",
+  "query",
+  "header",
+  "expression",
+  "not",
+]);
+
+/**
+ * A Caddy server name or @id this server's route tools accept: word characters,
+ * "-" and "." (Caddyfile-adapted configs and hand-written ones use names like
+ * `prod.1` and `api.v2`, which caddy_list_routes displays and so must be able to
+ * act on). No "/" -- each is interpolated as ONE path segment -- and never a name
+ * made only of dots: ".", ".." and "..." are path-traversal / Caddy-special
+ * segments, not keys (api.ts refuses "." and ".." outright, and Caddy strips a
+ * trailing "...").
+ */
+export const NAME_PATTERN = /^(?!\.+$)[\w.-]{1,128}$/;
+
+/**
  * Serialize as many WHOLE routes as fit under ROUTES_JSON_MAX_CHARS.
  *
  * Two reasons this isn't `JSON.stringify(routes).slice(0, cap)`:
@@ -92,13 +133,43 @@ function serializeRoutesCapped(routes: unknown[]): { json: string; shown: number
   return { json: `[\n${parts.join(",\n")}\n]`, shown: parts.length };
 }
 
-/** Join an unknown value as comma-separated strings if it's an array; return "" otherwise */
-function safeJoin(value: unknown): string {
+/**
+ * Join an unknown value as comma-separated strings if it's an array; return ""
+ * otherwise. At most `max` entries are shown; the rest become a "+N more" tail
+ * so one route fronting thousands of hosts cannot produce a megabyte line.
+ */
+function safeJoin(value: unknown, max = SUMMARY_LIST_MAX): string {
   if (!Array.isArray(value)) return "";
-  return value
-    .filter((v) => v !== null && v !== undefined)
-    .map(String)
-    .join(",");
+  const items = value.filter((v) => v !== null && v !== undefined).map(String);
+  if (items.length <= max) return items.join(",");
+  return `${items.slice(0, max).join(",")},...(+${items.length - max} more)`;
+}
+
+/** Shorten free text to `max` characters, saying how much was cut. */
+function clipText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}...(+${text.length - max} chars)`;
+}
+
+/**
+ * Structural JSON equality, insensitive to object key order. Used to recognise
+ * "the same route" across two reads, and our own route after a write whose
+ * response was lost -- both come back through Caddy's JSON encoder, which need
+ * not preserve the key order a caller wrote.
+ */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => sameJson(v, b[i]));
+  }
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every(
+    (k) => Object.hasOwn(b, k) && sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
 }
 
 /**
@@ -138,7 +209,15 @@ function stripPort(host: string): string {
   return host.substring(0, colonIdx);
 }
 
-/** Parse a "from" string like "api.example.com" or "example.com/api/*" into match object */
+/**
+ * Parse a "from" string like "api.example.com" or "example.com/api/*" into match object.
+ *
+ * A bare "/" path means "every path" in BOTH forms: "example.com/" yields the
+ * host alone, and "/" on its own yields an EMPTY object -- no matcher at all,
+ * which the caller writes as a catch-all route. Caddy path matchers are exact
+ * strings (with an optional trailing "*"), so path: ["/"] would match only the
+ * literal root request, which is never what a caller writing "/" meant.
+ */
 export function parseFrom(from: string): { host?: string[]; path?: string[] } {
   // Case-insensitive: URL schemes are (RFC 3986), so "HTTPS://example.com" must
   // not leave "HTTPS:" behind as the host matcher.
@@ -158,7 +237,9 @@ export function parseFrom(from: string): { host?: string[]; path?: string[] } {
       match.path = [path];
     }
   } else if (cleaned.startsWith("/")) {
-    match.path = [cleaned];
+    // Same rule as the host form above: a lone "/" is "all paths", i.e. no path
+    // matcher. With no host either, the result is {} -- a catch-all.
+    if (cleaned !== "/") match.path = [cleaned];
   } else {
     match.host = [stripPort(cleaned)];
   }
@@ -195,7 +276,7 @@ function withDefaultPort(dial: string, port: number): string {
 }
 
 interface UpstreamPlan {
-  /** Dial addresses, scheme stripped and (for TLS upstreams) port-normalized. */
+  /** Dial addresses, scheme stripped and (for http:// and https:// entries) port-normalized. */
   dials: string[];
   /** True when the handler must carry a TLS transport to reach these upstreams. */
   tls: boolean;
@@ -256,7 +337,11 @@ function planUpstreams(to: string[]): UpstreamPlan | { error: string } {
     }
     if (isTls) secure++;
     else plain++;
-    dials.push(isTls ? withDefaultPort(dial, 443) : dial);
+    // The URL form pins the port its scheme implies, for the reason in
+    // withDefaultPort: once stripped, nothing in the dial says 443 or 80. A
+    // SCHEMELESS entry is left exactly as written -- it may be a Caddy network
+    // address ("unix//run/app.sock"), where appending ":80" would corrupt it.
+    dials.push(isTls ? withDefaultPort(dial, 443) : hasScheme ? withDefaultPort(dial, 80) : dial);
   }
   if (secure > 0 && plain > 0) {
     return {
@@ -314,6 +399,58 @@ function isUnknownId(res: { ok: boolean; status: number; error?: string }): bool
 }
 
 /**
+ * Caddy's answer to a POST at `.../routes` on a server that has no routes ARRAY.
+ *
+ * A server with no `routes` key ({"listen": [":80"]}) is valid config. But POST
+ * appends only to an existing array; on an absent (or null) key it SETS the
+ * key to the posted value, so the route object lands as `routes` itself and the
+ * reload fails to decode it: "json: cannot unmarshal object into Go struct
+ * field Server.routes of type caddyhttp.RouteList". Caddy rolls the change back,
+ * so the failed POST leaves the config untouched and the write can be redone
+ * as an array.
+ */
+function isRoutesNotArray(res: { ok: boolean; error?: string }): boolean {
+  if (res.ok) return false;
+  const body = res.error ?? "";
+  return body.includes("cannot unmarshal object") && body.includes("RouteList");
+}
+
+/**
+ * Append `route` to a server's routes, creating the array on a routeless server.
+ *
+ * The happy path is the one POST it always was. Only when that POST fails
+ * because the server has no routes array (isRoutesNotArray) does this write the
+ * array itself:
+ *   PUT [route]  -- strictly-create, so it cannot clobber a routes list another
+ *                   writer created meanwhile; that case is a 409.
+ *   on a 409, re-read the key:
+ *     null       -- the key exists but holds null (`"routes": null`), which a
+ *                   PUT never replaces: PATCH [route]. The re-read caches the
+ *                   key's ETag, so the PATCH carries If-Match.
+ *     an array holding this route -- our own PUT landed and its response was
+ *                   lost (api.ts replays a PUT on a transport failure, and the
+ *                   replay is what answered 409): already done.
+ *     any other array -- another writer created it: POST again, which now appends.
+ * Every other outcome is returned as-is for the caller's usual handling
+ * (isParentMissing, formatResult).
+ */
+async function appendRoute(srv: string, route: Record<string, unknown>): Promise<ApiResponse> {
+  const routesPath = `apps/http/servers/${srv}/routes`;
+  const posted = await api.configPost(routesPath, route);
+  if (!isRoutesNotArray(posted)) return posted;
+  const put = await api.configPut(routesPath, [route]);
+  if (put.ok || put.status !== 409) return put;
+  const current = await api.configGet<unknown>(routesPath);
+  if (!current.ok) return current;
+  if (current.data === null || current.data === undefined) return api.configPatch(routesPath, [route]);
+  if (Array.isArray(current.data)) {
+    if (current.data.some((r) => sameJson(r, route))) return { ok: true, status: current.status };
+    return api.configPost(routesPath, route);
+  }
+  return put;
+}
+
+/**
  * A Caddy route always carries a top-level `handle` array. Other config
  * objects an @id can point at -- TLS issuers, server blocks, listener entries,
  * individual handler configs nested elsewhere -- do not. We use this to refuse
@@ -343,6 +480,11 @@ function isRouteShape(obj: unknown): boolean {
  * and the safer one (strictly-create: a name that is already taken is a 409, where
  * POST silently swaps the server out). This is reached on a traversal failure, which
  * means the parents may be missing too -- the case only PUT handles.
+ *
+ * `"routes": []` stays in the recipe but is no longer load-bearing. It used to be:
+ * a route POST on a server with no routes key fails to decode ("cannot unmarshal
+ * object ... RouteList"), and the text insisted on it for that reason. The route
+ * tools now create the array themselves on that failure (appendRoute).
  */
 function serverNotFoundError(srv: string, op = "operation") {
   return {
@@ -357,8 +499,8 @@ function serverNotFoundError(srv: string, op = "operation") {
           `creates the key along with any missing apps/http/servers parents, so it works even on an instance ` +
           `with no config at all, and fails with 409 if the server already exists -- whereas "append" (POST) ` +
           `would replace an existing server and cannot create missing parents, and the default "overwrite" ` +
-          `fails with "key does not exist"; and "routes": [] must be present, or adding the first route fails, ` +
-          `because a POST creates a missing routes key as an object rather than an array.`,
+          `fails with "key does not exist". ("routes": [] is optional: the route tools create the routes ` +
+          `array on a server that has none.)`,
       },
     ],
   };
@@ -433,27 +575,24 @@ export function registerRouteTools(server: McpServer) {
       "When `id` is SUPPLIED the route is written via PATCH under that @id, so repeat calls REPLACE in place (idempotent). " +
       "Strongly recommended: supply a stable `id` for any route managed from automation or production tooling. " +
       "Note: @ids are config-global in Caddy (NOT route-scoped). If `id` collides with an @id used by a non-route object (TLS issuer, server, etc.) the call refuses with an error rather than clobbering it. Once an @id is registered to a route under one server, subsequent calls update that route in place regardless of the `server` argument. " +
-      "Upstream scheme is honored: an `https://` upstream gets a TLS transport and defaults to port 443, anything else is dialed in the clear. A `to` list that MIXES https:// and non-https entries is refused — the TLS transport applies to the whole handler, not per-upstream — so split those into two routes or use caddy_add_route.",
+      "Upstream scheme is honored: an `https://` upstream gets a TLS transport and defaults to port 443, an `http://` one defaults to port 80, and anything else is dialed in the clear as written. A `to` list that MIXES https:// and non-https entries is refused — the TLS transport applies to the whole handler, not per-upstream — so split those into two routes or use caddy_add_route.",
     {
       from: z
         .string()
         .min(1)
-        .describe("Domain, path, or domain/path to match (e.g., 'api.local', '/api/*', 'app.local/ws')"),
+        .describe(
+          "Domain, path, or domain/path to match (e.g., 'api.local', '/api/*', 'app.local/ws'). A bare '/' path means every path: '/' alone writes a catch-all route (no matcher), and 'example.com/' matches every path on that host. To match only the literal root request, use caddy_add_route with path ['/'].",
+        ),
       to: z
         .array(z.string().min(1))
         .min(1)
         .describe(
-          "Upstream addresses, at least one (e.g., ['localhost:3000', 'localhost:3001']). An 'https://' prefix dials the upstream over TLS (port 443 unless one is given); http:// and bare addresses are dialed in the clear. Do not mix https:// and non-https entries in one call. An http(s):// entry with a path, query or fragment is refused: a dial is host and port only, so rewrite the path with a separate handler instead.",
+          "Upstream addresses, at least one (e.g., ['localhost:3000', 'localhost:3001']). An 'https://' prefix dials the upstream over TLS (port 443 unless one is given); 'http://' dials in the clear (port 80 unless one is given); a bare address is dialed in the clear exactly as written. Do not mix https:// and non-https entries in one call. An http(s):// entry with a path, query or fragment is refused: a dial is host and port only, so rewrite the path with a separate handler instead.",
         ),
-      server: z
-        .string()
-        .regex(/^[\w-]{1,128}$/)
-        .optional()
-        .default("srv0")
-        .describe("Caddy server name (default: srv0)"),
+      server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
       id: z
         .string()
-        .regex(/^[\w-]{1,128}$/)
+        .regex(NAME_PATTERN)
         .optional()
         .describe(
           "Optional stable @id for the route. When set, repeat calls REPLACE the route in place (idempotent). When omitted, the route is APPENDED — calling twice with identical args creates a duplicate route. @ids are config-global in Caddy: if this id is already used by a non-route object the call refuses rather than clobbering it.",
@@ -475,8 +614,10 @@ export function registerRouteTools(server: McpServer) {
       // A `from` that carries no matchable token ("https://", " ", "  ")
       // survives the min(1) schema check but parses to an empty host matcher,
       // which can never fire. Refuse rather than write a dead route. The
-      // trim() on the host covers any whitespace the parse leaves behind.
-      if (match.host?.[0]?.trim() === "" || (match.host === undefined && match.path === undefined)) {
+      // trim() on the host covers any whitespace the parse leaves behind. (An
+      // EMPTY match -- no host and no path -- is not this case: parseFrom
+      // returns that only for a bare "/", which is a deliberate catch-all.)
+      if (match.host?.[0]?.trim() === "") {
         return {
           isError: true,
           content: [
@@ -505,11 +646,13 @@ export function registerRouteTools(server: McpServer) {
       if (plan.tls) {
         proxyHandler.transport = { protocol: "http", tls: {} };
       }
-      const route: Record<string, unknown> = {
-        match: [match],
-        handle: [proxyHandler],
-        terminal: true,
-      };
+      // A catch-all ("/") carries no `match` key at all -- Caddy's own spelling
+      // of "every request", the shape the Caddyfile adapter emits for a site
+      // block with no matcher -- rather than an empty matcher set.
+      const catchAll = match.host === undefined && match.path === undefined;
+      const route: Record<string, unknown> = catchAll
+        ? { handle: [proxyHandler], terminal: true }
+        : { match: [match], handle: [proxyHandler], terminal: true };
       if (id) {
         route["@id"] = id;
         // GET-first dispatch on the supplied @id:
@@ -573,7 +716,7 @@ export function registerRouteTools(server: McpServer) {
         if (!isUnknownId(existing)) {
           return formatResult(existing);
         }
-        const postRes = await api.configPost(`apps/http/servers/${srv}/routes`, route);
+        const postRes = await appendRoute(srv, route);
         if (postRes.ok) {
           return {
             content: [
@@ -591,7 +734,7 @@ export function registerRouteTools(server: McpServer) {
         }
         return formatResult(postRes);
       }
-      const res = await api.configPost(`apps/http/servers/${srv}/routes`, route);
+      const res = await appendRoute(srv, route);
       if (res.ok) {
         return { content: [{ type: "text" as const, text: `Route added: ${from} → ${cleanedTo.join(", ")}` }] };
       }
@@ -612,18 +755,33 @@ export function registerRouteTools(server: McpServer) {
       handle: z
         .array(z.record(z.string(), z.any()))
         .describe("Array of handler objects (e.g., [{ handler: 'file_server', root: '/var/www' }])"),
-      server: z
-        .string()
-        .regex(/^[\w-]{1,128}$/)
-        .optional()
-        .default("srv0")
-        .describe("Caddy server name (default: srv0)"),
+      server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
       terminal: z.boolean().optional().default(true).describe("Stop processing further routes after this one matches"),
+      id: z
+        .string()
+        .regex(NAME_PATTERN)
+        .optional()
+        .describe(
+          'Optional @id for the route, so caddy_remove_route / caddy_config_by_id can address it stably. This tool always APPENDS: if the @id is already in use anywhere in the config, Caddy rejects the change with "duplicate ID" and nothing is written. To replace a reverse-proxy route in place, use caddy_reverse_proxy with `id`.',
+        ),
+      group: z
+        .string()
+        .min(1)
+        .max(128)
+        .optional()
+        .describe(
+          "Optional route group. Of all routes sharing a group name, only the FIRST that matches a request runs (Caddy's mutually-exclusive grouping, as the Caddyfile's `handle` blocks use).",
+        ),
     },
     { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    async ({ match, handle, server: srv, terminal }) => {
-      const route = { match, handle, terminal };
-      const res = await api.configPost(`apps/http/servers/${srv}/routes`, route);
+    async ({ match, handle, server: srv, terminal, id, group }) => {
+      // Key order mirrors how Caddy serializes a route ("@id" and group first);
+      // absent options are left out rather than written as empty values.
+      const route: Record<string, unknown> = {};
+      if (id) route["@id"] = id;
+      if (group) route.group = group;
+      Object.assign(route, { match, handle, terminal });
+      const res = await appendRoute(srv, route);
       if (isParentMissing(res)) {
         return serverNotFoundError(srv, "caddy_add_route");
       }
@@ -635,14 +793,10 @@ export function registerRouteTools(server: McpServer) {
     "caddy_list_routes",
     "List all routes on a Caddy HTTP server with a human-readable summary of matchers and handlers, followed by the raw route JSON. " +
       "Both halves are capped on large servers: the summary at 500 routes, the JSON at 20000 characters (truncated on whole-route boundaries, so it always parses). " +
+      "Each summary line is shortened too -- lists past 5 entries and expressions past 80 characters end in '...(+N more)' / '...(+N chars)', and a line is cut at 400 characters -- so read exact values from the JSON block. " +
       "When either cap trims output, a note says how many routes were omitted -- read the rest with caddy_config_get at 'apps/http/servers/<server>/routes'.",
     {
-      server: z
-        .string()
-        .regex(/^[\w-]{1,128}$/)
-        .optional()
-        .default("srv0")
-        .describe("Caddy server name (default: srv0)"),
+      server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async ({ server: srv }) => {
@@ -659,7 +813,7 @@ export function registerRouteTools(server: McpServer) {
       if (!serverRes.ok) return formatResult(serverRes);
 
       // A `null` body is a 200, so the guard above never catches it. Without this
-      // check the `|| {}` below collapses null into an empty config and an unknown
+      // check a null would read as an empty config and an unknown
       // server renders as `Server "typo" (listen: default) -- no routes configured`
       // with no isError flag: the operator is told a server they believe is live
       // has no routes, which invites them to overwrite it. `undefined` (an empty
@@ -670,10 +824,10 @@ export function registerRouteTools(server: McpServer) {
         return serverNullError(srv);
       }
 
-      const serverConfig = serverRes.data || {};
+      const serverConfig = serverRes.data;
       const routes: unknown[] = Array.isArray(serverConfig.routes) ? serverConfig.routes : [];
       const listen: unknown[] = Array.isArray(serverConfig.listen) ? serverConfig.listen : [];
-      const listenStr = listen.map(String).join(", ") || "default";
+      const listenStr = listen.map(String).join(", ") || "none";
 
       if (routes.length === 0) {
         return {
@@ -733,23 +887,14 @@ export function registerRouteTools(server: McpServer) {
             }
             if (m.query) parts.push("query=...");
             if (m.header) parts.push("header=...");
-            if (m.expression) parts.push(`expr(${typeof m.expression === "string" ? m.expression : "..."})`);
+            if (m.expression) {
+              const expr = typeof m.expression === "string" ? clipText(m.expression, SUMMARY_TEXT_MAX) : "...";
+              parts.push(`expr(${expr})`);
+            }
             if (m.not) parts.push("not(...)");
             // Show any unrecognized matcher types
-            const known = new Set([
-              "host",
-              "path",
-              "method",
-              "protocol",
-              "remote_ip",
-              "client_ip",
-              "query",
-              "header",
-              "expression",
-              "not",
-            ]);
             for (const key of Object.keys(m)) {
-              if (!known.has(key)) parts.push(`${key}=...`);
+              if (!KNOWN_MATCHERS.has(key)) parts.push(`${key}=...`);
             }
             if (parts.length === 0) return "catch-all";
             return parts.join(" ");
@@ -763,15 +908,15 @@ export function registerRouteTools(server: McpServer) {
             const h = rawHandler as CaddyHandler;
             if (h.handler === "reverse_proxy") {
               const upstreamsArr: unknown[] = Array.isArray(h.upstreams) ? h.upstreams : [];
-              const upstreams = upstreamsArr
-                .map((u) => {
+              const upstreams = safeJoin(
+                upstreamsArr.map((u) => {
                   if (u && typeof u === "object") {
                     const dial = (u as CaddyUpstream).dial;
                     if (typeof dial === "string") return dial;
                   }
                   return "?";
-                })
-                .join(",");
+                }),
+              );
               return `reverse_proxy(${upstreams})`;
             }
             if (h.handler === "file_server") {
@@ -808,7 +953,10 @@ export function registerRouteTools(server: McpServer) {
           .join(" → ");
 
         const terminal = route.terminal === true ? " [terminal]" : "";
-        lines.push(`  Route ${i}:${id}${group} ${matchers} → ${handlers}${terminal}`);
+        // The per-list caps above bound each part; this bounds their sum (many
+        // matcher sets, a long handler chain, an outsized @id). The full route
+        // is always in the JSON block, or via caddy_config_get.
+        lines.push(clipText(`  Route ${i}:${id}${group} ${matchers} → ${handlers}${terminal}`, ROUTE_LINE_MAX_CHARS));
       }
       if (summarized < routes.length) {
         lines.push(
@@ -835,13 +983,13 @@ export function registerRouteTools(server: McpServer) {
 
   server.tool(
     "caddy_remove_route",
-    "Remove a route. Target by @id (preferred — stable across reorderings) or by array index on a specific server. Index-based removal is a two-step read-then-delete and can race against concurrent edits; prefer @id when possible. " +
+    "Remove a route. Target by @id (preferred — stable across reorderings) or by array index on a specific server. Index-based removal reads the route at that index and deletes it with an If-Match precondition, so a concurrent insert or reorder makes the call fail (412, or a 'routes changed' error) instead of removing a different route; prefer @id when possible. " +
       "Only the @id mode is idempotent: a repeat call cannot remove a different route, it just reports the id as gone. The index mode is NOT — Caddy re-packs the routes array after a removal, so calling with index 2 twice removes TWO DIFFERENT routes. " +
       "@ids are config-global in Caddy (NOT route-scoped): if `id` resolves to a non-route object (TLS issuer, server, etc.) the call refuses rather than deleting it.",
     {
       id: z
         .string()
-        .regex(/^[\w-]{1,128}$/)
+        .regex(NAME_PATTERN)
         .optional()
         .describe("The @id of the route to remove (preferred — stable even if routes get reordered)"),
       index: z
@@ -852,7 +1000,7 @@ export function registerRouteTools(server: McpServer) {
         .describe("Zero-based index of the route in the server's routes array (only used if id is not provided)"),
       server: z
         .string()
-        .regex(/^[\w-]{1,128}$/)
+        .regex(NAME_PATTERN)
         .optional()
         .default("srv0")
         .describe("Caddy server name when using index (default: srv0). Ignored when id is provided."),
@@ -865,13 +1013,12 @@ export function registerRouteTools(server: McpServer) {
     // each time. The weaker of the two has to win.
     { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ id, index, server: srv, confirm }) => {
-      if (!id && index === undefined) {
-        return {
-          isError: true,
-          content: [{ type: "text" as const, text: "Error: must provide either id or index" }],
-        };
-      }
+      const noTarget = {
+        isError: true,
+        content: [{ type: "text" as const, text: "Error: must provide either id or index" }],
+      };
       if (!confirm) {
+        if (!id && index === undefined) return noTarget;
         const target = id ? `@id="${id}"` : `route ${index} on server "${srv}"`;
         return {
           isError: true,
@@ -917,17 +1064,12 @@ export function registerRouteTools(server: McpServer) {
         if (res.ok) return { content: [{ type: "text" as const, text: `Route @id="${id}" removed.` }] };
         return formatResult(res);
       }
-      // The id branch always returns, and the top guard rejected the
-      // both-absent case -- so an index is guaranteed here. Narrow it for the
-      // type-checker (this branch is unreachable in practice).
-      if (index === undefined) {
-        return {
-          isError: true,
-          content: [{ type: "text" as const, text: "Error: must provide either id or index" }],
-        };
-      }
+      // The id branch always returns, so this is the confirmed call that named
+      // neither target (an unconfirmed one was answered above).
+      if (index === undefined) return noTarget;
       // Read first to bounds-check the index and give a clear error if out of range.
-      const readRes = await api.configGet(`apps/http/servers/${srv}/routes`);
+      const routesPath = `apps/http/servers/${srv}/routes`;
+      const readRes = await api.configGet(routesPath);
       // A traversal failure means the server (or a parent above it) does not
       // exist; say so with the create-it recipe, as caddy_list_routes and
       // caddy_add_route do, instead of passing Caddy's raw
@@ -962,7 +1104,35 @@ export function registerRouteTools(server: McpServer) {
           ],
         };
       }
-      const res = await api.configDelete(`apps/http/servers/${srv}/routes/${index}`);
+      // Re-read the ONE route about to be deleted, at the exact path the DELETE
+      // will name. Two reasons:
+      //   1. If-Match. api.ts caches ETags per exact path, so the list read
+      //      above arms a write to `.../routes`, not to `.../routes/<index>` --
+      //      without this read the DELETE goes out unguarded, and a concurrent
+      //      insert or reorder between read and delete removes whichever route
+      //      now sits at that index. With it, Caddy answers 412 if the slot's
+      //      content changed after this read.
+      //   2. The window BEFORE this read: if the slot no longer holds the route
+      //      the list showed, the array changed under us. Refuse rather than
+      //      delete what the caller did not see.
+      const itemPath = `${routesPath}/${index}`;
+      const itemRes = await api.configGet(itemPath);
+      if (!itemRes.ok) return formatResult(itemRes);
+      if (!sameJson(itemRes.data, routes[index])) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text:
+                `Error: the routes on server "${srv}" changed while this call was running -- index ${index} no ` +
+                `longer holds the route it held a moment ago, so nothing was removed. Re-list with ` +
+                `caddy_list_routes and retry, or remove by @id, which is stable across reorderings.`,
+            },
+          ],
+        };
+      }
+      const res = await api.configDelete(itemPath);
       if (res.ok) {
         return { content: [{ type: "text" as const, text: `Route ${index} removed from server "${srv}".` }] };
       }

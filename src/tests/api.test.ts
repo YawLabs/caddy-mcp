@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+// Every vi.spyOn in this file (AbortSignal.timeout, console.error, setTimeout)
+// is restored here even when the test's assertions threw before its own
+// mockRestore. Vitest 4's restoreAllMocks touches only spyOn spies, so the
+// vi.fn stubs assigned to globalThis.fetch are unaffected (each describe puts
+// the real fetch back itself).
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe("api", () => {
   const originalFetch = globalThis.fetch;
   const savedUrl = process.env.CADDY_ADMIN_URL;
@@ -12,16 +21,28 @@ describe("api", () => {
   /** One exported api call, reduced to the fields the policy tests assert on. */
   type Call = (api: Api) => Promise<{ ok: boolean; status: number; error?: string; outcomeUnknown?: boolean }>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     delete process.env.CADDY_ADMIN_URL;
     delete process.env.CADDY_API_TOKEN;
     delete process.env.CADDY_LOAD_TIMEOUT;
     delete process.env.CADDY_TIMEOUT;
     // Disable retries by default so existing tests run in a single attempt.
     process.env.CADDY_MAX_RETRIES = "0";
+    // The module instance the test is about to import: an empty ETag cache, so
+    // no test depends on another having used a different path, and no real
+    // backoff sleeps -- the retry tests assert order and count, not delay.
+    // A test that calls vi.resetModules gets a fresh module with production
+    // defaults and must set the scale again itself.
+    const api = await import("../api.js");
+    api.__testing.resetEtagCache();
+    api.__testing.setRetryDelayScale(0);
+    api.__testing.setSettleCapMs(undefined);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    const api = await import("../api.js");
+    api.__testing.setRetryDelayScale(1);
+    api.__testing.setSettleCapMs(undefined);
     globalThis.fetch = originalFetch;
     if (savedUrl !== undefined) {
       process.env.CADDY_ADMIN_URL = savedUrl;
@@ -86,6 +107,26 @@ describe("api", () => {
 
     await api.configGet();
     expect(capturedHeaders.Authorization).toBe("Bearer test-token-123");
+  });
+
+  // Trimmed like CADDY_ADMIN_URL: a token read from a file or an .env line
+  // often carries a trailing newline, which is not part of the token.
+  it.each([
+    [" test-token-123\n", "Bearer test-token-123"],
+    ["\ttest-token-123  ", "Bearer test-token-123"],
+    ["   ", undefined],
+    ["\n", undefined],
+  ])("trims CADDY_API_TOKEN=%j before sending it", async (token, expected) => {
+    process.env.CADDY_API_TOKEN = token;
+    const api = await import("../api.js");
+    let capturedHeaders: Record<string, string> = {};
+    globalThis.fetch = vi.fn(async (_url: any, opts: any) => {
+      capturedHeaders = opts.headers;
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await api.configGet();
+    expect(capturedHeaders.Authorization).toBe(expected);
   });
 
   it("handles connection refused gracefully", async () => {
@@ -231,9 +272,9 @@ describe("api", () => {
       }) as any;
 
       await api.configGet();
-      // Hard-capped at 5 retries = 6 attempts total, with per-retry delay capped at 2000ms
+      // Hard-capped at 5 retries = 6 attempts total.
       expect(calls).toBe(6);
-    }, 15000);
+    });
 
     it("warns once on stderr when CADDY_MAX_RETRIES exceeds the hard cap", async () => {
       // Fresh module so the per-process warn-once flag isn't already tripped
@@ -243,6 +284,8 @@ describe("api", () => {
       const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
         const api = await import("../api.js");
+        // A fresh module starts with the production backoff.
+        api.__testing.setRetryDelayScale(0);
         globalThis.fetch = vi.fn(async () => new Response("down", { status: 503 })) as any;
 
         // Two requests -- the warning must fire only on the first.
@@ -256,7 +299,7 @@ describe("api", () => {
       } finally {
         errSpy.mockRestore();
       }
-    }, 15000);
+    });
 
     it("does not warn when CADDY_MAX_RETRIES is within the hard cap", async () => {
       vi.resetModules();
@@ -888,7 +931,8 @@ describe("api", () => {
 
     it("rejects .. in configPost, configPut, configPatch, configDelete", async () => {
       const api = await import("../api.js");
-      globalThis.fetch = vi.fn(async () => new Response("{}", { status: 200 })) as any;
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      globalThis.fetch = fetchSpy as any;
 
       for (const call of [
         api.configPost("apps/../stop", {}),
@@ -900,6 +944,144 @@ describe("api", () => {
         expect(res.ok).toBe(false);
         expect(res.error).toContain("'..'");
       }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    // Go's ServeMux answers any path that changes under cleaning with a 301,
+    // and fetch followed a 301 on a POST as a bodiless GET -- so
+    // `POST /config/apps//routes` came back 200 with the current routes, an
+    // append reported as done. Refused before anything is sent.
+    it.each<[string, Call]>([
+      ["configGet with an interior '//'", (api) => api.configGet("apps//http")],
+      ["configPost with an interior '//'", (api) => api.configPost("apps/http/servers/s//routes", {})],
+      ["configPut with an interior '//'", (api) => api.configPut("apps//http/servers/s", {})],
+      ["configPatch with an interior '//'", (api) => api.configPatch("apps//http", {})],
+      ["configDelete with an interior '//'", (api) => api.configDelete("apps//http")],
+      // normalizePath eats ONE leading "/" and one "config/"; what is left here
+      // would be sent as `/config//apps`.
+      ["configGet with a doubled leading slash", (api) => api.configGet("//apps")],
+      ["configPatch with /config//", (api) => api.configPatch("/config//apps", {})],
+      // idPath joins with "/", so a subpath that starts with one doubles it:
+      // `/id/r1//handle`.
+      ["configByIdSet with a subpath starting with '/'", (api) => api.configByIdSet("r1", [], "POST", "/handle")],
+      ["configByIdGet with an interior '//' in the subpath", (api) => api.configByIdGet("r1", "handle//0")],
+      ["configByIdDelete with an id that starts with '/'", (api) => api.configByIdDelete("/r1")],
+      ["configByIdGet with an interior '//' in the id", (api) => api.configByIdGet("a//b")],
+      ["a doubled slash in front of a '...' leaf", (api) => api.configPost("apps//...", [])],
+    ])("refuses %s without sending it", async (_label, call) => {
+      const api = await import("../api.js");
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      globalThis.fetch = fetchSpy as any;
+
+      const res = await call(api);
+      expect(res.ok).toBe(false);
+      expect(res.status).toBe(0);
+      expect(res.error).toContain("empty segments");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    // The refusal is for an empty segment with a real one AFTER it. Trailing
+    // slashes are Caddy's to trim, and the root spellings isRootConfigPath
+    // accepts stay sendable (tools send the canonical "" for the root anyway).
+    it.each([
+      ["apps/", "/config/apps/"],
+      ["apps/http/servers/srv0/routes/0//", "/config/apps/http/servers/srv0/routes/0//"],
+      ["//", "/config//"],
+      ["/config//", "/config//"],
+      ["//...", "/config//..."],
+      [".../", "/config/.../"],
+      ["apps/http/servers/srv0/routes/...", "/config/apps/http/servers/srv0/routes/..."],
+    ])("still sends %p", async (path, sent) => {
+      const api = await import("../api.js");
+      let sentPath = "";
+      globalThis.fetch = vi.fn(async (url: any) => {
+        sentPath = new URL(String(url)).pathname;
+        return new Response("{}", { status: 200 });
+      }) as any;
+
+      expect((await api.configGet(path)).ok).toBe(true);
+      expect(sentPath).toBe(sent);
+    });
+
+    // The second half of the '//' fix: whatever gets past rejectTraversal (a
+    // doubled TRAILING slash, a proxy that redirects http to https) is never
+    // followed, on any method.
+    describe("admin API redirects are never followed", () => {
+      it("asks fetch not to follow, and reports a 3xx as a failure without retrying it", async () => {
+        process.env.CADDY_MAX_RETRIES = "3";
+        const api = await import("../api.js");
+        const redirectModes: unknown[] = [];
+        globalThis.fetch = vi.fn(async (_url: any, opts: any) => {
+          redirectModes.push(opts?.redirect);
+          return new Response("", { status: 301, headers: { Location: "/config/apps/" } });
+        }) as any;
+
+        const res = await api.configPatch("apps//", {});
+        expect(res.ok).toBe(false);
+        expect(res.status).toBe(301);
+        expect(res.error).toContain('redirect to "/config/apps/"');
+        expect(res.error).toContain("This request changed nothing");
+        expect(redirectModes).toEqual(["manual"]);
+      });
+
+      // A runtime that filters a manual redirect the browser way hands back an
+      // opaque response with status 0 -- which must not read as a transport
+      // failure and be replayed.
+      it("treats an opaque redirect as a redirect, not as a status-0 transport failure", async () => {
+        process.env.CADDY_MAX_RETRIES = "3";
+        const api = await import("../api.js");
+        let calls = 0;
+        globalThis.fetch = vi.fn(async () => {
+          calls++;
+          const opaque = new Response(null, { status: 200 });
+          Object.defineProperty(opaque, "type", { value: "opaqueredirect" });
+          Object.defineProperty(opaque, "status", { value: 0 });
+          Object.defineProperty(opaque, "ok", { value: false });
+          return opaque;
+        }) as any;
+
+        const res = await api.configGet("apps/");
+        expect(res.ok).toBe(false);
+        expect(res.error).toContain("with a redirect for GET /config/apps/");
+        expect(calls).toBe(1);
+      });
+
+      // Through the REAL fetch against a server that redirects the way Go's
+      // ServeMux does (301 to the cleaned path): the POST arrives once and no
+      // bodiless GET follows it. Before, fetch re-sent it as a GET and the append
+      // came back ok with the current routes.
+      it("does not turn a redirected POST into a GET that reports success", async () => {
+        const { createServer } = await import("node:http");
+        const received: string[] = [];
+        const server = createServer((req, res) => {
+          received.push(`${req.method} ${req.url}`);
+          req.resume();
+          req.on("end", () => {
+            const url = req.url ?? "/";
+            if (url.includes("//")) {
+              res.writeHead(301, { Location: url.replace(/\/{2,}/g, "/"), "Content-Length": 0 });
+              res.end();
+              return;
+            }
+            const body = req.method === "GET" ? "[]" : "";
+            res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+            res.end(body);
+          });
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const { port } = server.address() as import("node:net").AddressInfo;
+        process.env.CADDY_ADMIN_URL = `http://127.0.0.1:${port}`;
+        try {
+          const api = await import("../api.js");
+          const res = await api.configPost("apps/http/servers/s/routes//", { handle: [] });
+          expect(res.ok).toBe(false);
+          expect(res.status).toBe(301);
+          expect(received).toEqual(["POST /config/apps/http/servers/s/routes//"]);
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      });
     });
 
     it("rejects .. in configById subpath", async () => {
@@ -1149,7 +1331,6 @@ describe("api", () => {
   describe("ETag cache refresh on writes", () => {
     it("refreshes cached ETag from a successful write response and uses it on the next chained write", async () => {
       const api = await import("../api.js");
-      // Use a unique path so prior tests don't leak cache state.
       const target = "etag-refresh-target";
       const calls: Array<{ method: string; ifMatch: string | null }> = [];
       globalThis.fetch = vi.fn(async (_url: any, opts: any) => {
@@ -1174,11 +1355,11 @@ describe("api", () => {
       const getRes = await api.configGet(target);
       expect(getRes.ok).toBe(true);
 
-      // First PATCH -- should send If-Match: etag-1, then refresh to etag-2.
+      // First PATCH -- sends the GET's ETag (...1f2e), then caches the one it answered with (...2a3b).
       const patch1 = await api.configPatch(target, { foo: 1 });
       expect(patch1.ok).toBe(true);
 
-      // Second PATCH -- should send If-Match: etag-2 (refreshed from previous response).
+      // Second PATCH -- sends the refreshed ETag (...2a3b).
       const patch2 = await api.configPatch(target, { foo: 2 });
       expect(patch2.ok).toBe(true);
 
@@ -1217,11 +1398,11 @@ describe("api", () => {
       // Prime cache with a GET.
       await api.configGet(target);
 
-      // PUT -- should send If-Match: put-etag-1, then refresh to put-etag-2.
+      // PUT -- sends the GET's ETag (...3c4d), then caches the one it answered with (...4d5e).
       const putRes = await api.configPut(target, { foo: 1 });
       expect(putRes.ok).toBe(true);
 
-      // Chained PATCH -- should send If-Match: put-etag-2 (refreshed from PUT response).
+      // Chained PATCH -- sends the ETag refreshed from the PUT response (...4d5e).
       const patchRes = await api.configPatch(target, { foo: 2 });
       expect(patchRes.ok).toBe(true);
 
@@ -1258,7 +1439,7 @@ describe("api", () => {
       // Prime cache with a GET.
       await api.configGet(target);
 
-      // POST -- sends If-Match: post-etag-1, then cache should be invalidated
+      // POST -- sends the GET's ETag (...5e6f), then the cache is invalidated
       // regardless of the returned ETag.
       const postRes = await api.configPost(target, { foo: 1 });
       expect(postRes.ok).toBe(true);
@@ -1299,7 +1480,7 @@ describe("api", () => {
       // Prime cache with a GET.
       await api.configGet(target);
 
-      // DELETE -- sends If-Match: delete-etag-1, then cache should be invalidated.
+      // DELETE -- sends the GET's ETag (...7081), then the cache is invalidated.
       const delRes = await api.configDelete(target);
       expect(delRes.ok).toBe(true);
 
@@ -1322,8 +1503,9 @@ describe("api", () => {
       // under "/config/", the DELETE looks up "/config//", and the root unload
       // goes out unguarded -- no If-Match, so no 412 if another writer changed
       // the config in between. (Caddy's admin mux registers the config route at
-      // "/config/" and answers the doubled spelling with a redirect, which the
-      // default fetch transport follows, so the unload still happens.)
+      // "/config/" and answers the doubled spelling with a 301, which this
+      // client no longer follows -- see "admin API redirects are never
+      // followed" -- so against a real Caddy the unload now fails loudly.)
       const api = await import("../api.js");
       const calls: Array<{ method: string; path: string; ifMatch: string | null }> = [];
       globalThis.fetch = vi.fn(async (url: any, opts: any) => {
@@ -1825,22 +2007,63 @@ describe("api", () => {
     });
   });
 
-  describe("retries POST to /stop (safe per policy)", () => {
-    it("retries POST to /stop on a gateway 503 (second-call is a no-op against an already-stopped server)", async () => {
-      // /stop is documented in isRetryableMethod as benign to retry -- a
-      // second call against an already-stopped server is a no-op.
+  // /stop used to be replayed as "a no-op against an already-stopped server".
+  // The no-op is a refused connection, and the replay's answer is what the
+  // caller saw: a stop that WORKED but lost its response was reported as
+  // "Cannot connect -- is Caddy running?". Replayed now only when the first
+  // attempt was refused, i.e. never reached Caddy.
+  describe("POST /stop is not replayed", () => {
+    const resetErr = () =>
+      new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) });
+    const refusedErr = () =>
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:2019"), { code: "ECONNREFUSED" }),
+      });
+
+    it("reports a lost response once, instead of the refusal a replay would get from a stopped Caddy", async () => {
       process.env.CADDY_MAX_RETRIES = "2";
       const api = await import("../api.js");
       let calls = 0;
       globalThis.fetch = vi.fn(async () => {
         calls++;
-        if (calls < 3) return new Response("upstream down", { status: 503 });
+        // First the lost response; a replay would find the port closed.
+        throw calls === 1 ? resetErr() : refusedErr();
+      }) as any;
+
+      const res = await api.stop();
+      expect(calls).toBe(1);
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain("ECONNRESET");
+      expect(res.error).not.toContain("ECONNREFUSED");
+    });
+
+    it("does not replay a /stop a proxy answered with a gateway status", async () => {
+      process.env.CADDY_MAX_RETRIES = "2";
+      const api = await import("../api.js");
+      let calls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        calls++;
+        return new Response("upstream down", { status: 503 });
+      }) as any;
+
+      const res = await api.stop();
+      expect(res.status).toBe(503);
+      expect(calls).toBe(1);
+    });
+
+    it("still retries a /stop whose first connection was refused", async () => {
+      process.env.CADDY_MAX_RETRIES = "2";
+      const api = await import("../api.js");
+      let calls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        calls++;
+        if (calls === 1) throw refusedErr();
         return new Response("", { status: 200 });
       }) as any;
 
       const res = await api.stop();
       expect(res.ok).toBe(true);
-      expect(calls).toBe(3);
+      expect(calls).toBe(2);
     });
   });
 
@@ -2146,20 +2369,8 @@ describe("api", () => {
         expect(res.error).not.toContain("The operation timed out");
       });
 
-      it("a timed-out GET still retries, and reports the budget rather than the runtime's text", async () => {
-        process.env.CADDY_MAX_RETRIES = "2";
-        const api = await import("../api.js");
-        let calls = 0;
-        globalThis.fetch = vi.fn(async () => {
-          calls++;
-          throw timedOutError();
-        }) as any;
-
-        const res = await api.configGet("apps");
-        expect(calls).toBe(3);
-        expect(res.error).toBe("Request timed out after 10000ms");
-        expect(res.outcomeUnknown).toBeUndefined();
-      });
+      // (The GET side of this wording is covered by "on a GET that never
+      // answers" below, which runs both wordings.)
 
       // By name, wherever it sits in the chain -- node:http wraps a signal
       // abort in an AbortError whose cause is the TimeoutError, and a runtime
@@ -2191,7 +2402,10 @@ describe("api", () => {
 
     // Nothing is left running inside Caddy behind a read or a pure
     // transformation, so these keep the ordinary transient-failure retry.
-    it.each(nonChanges)("on %s is still retried", async (_label, call) => {
+    // /stop is the exception, and not because of the deadline: it is never
+    // replayed once it may have reached Caddy (see "POST /stop is not
+    // replayed").
+    it.each(nonChanges.filter(([label]) => label !== "POST /stop"))("on %s is still retried", async (_label, call) => {
       process.env.CADDY_MAX_RETRIES = "2";
       const api = await import("../api.js");
       let calls = 0;
@@ -2206,7 +2420,7 @@ describe("api", () => {
       expect(calls).toBe(3);
     });
 
-    it("on a GET that never answers reports the bare timeout after the full retry budget", async () => {
+    it("does not replay a /stop whose deadline fired", async () => {
       process.env.CADDY_MAX_RETRIES = "2";
       const api = await import("../api.js");
       let calls = 0;
@@ -2215,9 +2429,29 @@ describe("api", () => {
         throw timeoutError();
       }) as any;
 
+      const res = await api.stop();
+      expect(res.error).toBe("Request timed out after 10000ms");
+      expect(calls).toBe(1);
+    });
+
+    // Both wordings: Node's, and the "timed out" one oam used up to 0.17.x --
+    // the budget is reported, never the runtime's own text.
+    it.each([
+      ["Node's wording", timeoutError],
+      ["'timed out' wording", () => new DOMException("The operation timed out", "TimeoutError")],
+    ])("on a GET that never answers reports the bare timeout after the full retry budget (%s)", async (_l, make) => {
+      process.env.CADDY_MAX_RETRIES = "2";
+      const api = await import("../api.js");
+      let calls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        calls++;
+        throw make();
+      }) as any;
+
       const res = await api.configGet("apps");
       expect(res.status).toBe(0);
       expect(res.error).toBe("Request timed out after 10000ms");
+      expect(res.outcomeUnknown).toBeUndefined();
       expect(calls).toBe(3);
     });
 
@@ -2440,24 +2674,57 @@ describe("api", () => {
       expect(res.error).toBe("bare string failure");
     });
 
-    it("echoes the raw admin URL when it cannot be parsed, without sending anything", async () => {
-      // The origin-stripping path is tested elsewhere. A malformed
-      // CADDY_ADMIN_URL is exactly when the user most needs the value echoed
-      // back to spot the typo; it is refused up front (see "CADDY_ADMIN_URL
-      // without an http(s) scheme"), so it never reaches the connect-failure
-      // message at all.
-      process.env.CADDY_ADMIN_URL = "not a url";
-      const api = await import("../api.js");
-      let fetchCalls = 0;
-      globalThis.fetch = vi.fn(async () => {
-        fetchCalls++;
-        throw new TypeError("fetch failed");
-      }) as any;
+    // "fetch failed" covers a refused port, a reset, a DNS miss and a TLS
+    // rejection alike; the connect message carries the underlying cause so
+    // "is Caddy running?" is not the only clue. The prefix is unchanged.
+    describe("the cause behind 'Cannot connect'", () => {
+      const PREFIX = "Cannot connect to Caddy admin API at http://localhost:2019 — is Caddy running?";
+      const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
 
-      const res = await api.configGet();
-      expect(res.ok).toBe(false);
-      expect(res.error).toContain('CADDY_ADMIN_URL="not a url"');
-      expect(fetchCalls).toBe(0);
+      it.each([
+        ["a reset", coded("ECONNRESET", "read ECONNRESET"), "read ECONNRESET"],
+        ["a DNS miss", coded("ENOTFOUND", "getaddrinfo ENOTFOUND caddy.local"), "getaddrinfo ENOTFOUND caddy.local"],
+        // A TLS error's message does not name its code, so the code is prefixed.
+        [
+          "a TLS rejection",
+          coded("DEPTH_ZERO_SELF_SIGNED_CERT", "self-signed certificate"),
+          "DEPTH_ZERO_SELF_SIGNED_CERT: self-signed certificate",
+        ],
+        // undici's own socket error, one level further down.
+        [
+          "undici's closed-socket error",
+          new Error("wrapped", { cause: coded("UND_ERR_SOCKET", "other side closed") }),
+          "UND_ERR_SOCKET: other side closed",
+        ],
+        // No code anywhere: the innermost message below fetch's own.
+        ["an uncoded cause", new Error("unexpected redirect"), "unexpected redirect"],
+        [
+          "a dual-stack refusal",
+          new AggregateError([
+            coded("ECONNREFUSED", "connect ECONNREFUSED ::1:2019"),
+            coded("ECONNREFUSED", "connect ECONNREFUSED 127.0.0.1:2019"),
+          ]),
+          "connect ECONNREFUSED ::1:2019; connect ECONNREFUSED 127.0.0.1:2019",
+        ],
+      ])("appends %s", async (_label, cause, described) => {
+        const api = await import("../api.js");
+        globalThis.fetch = vi.fn(async () => {
+          throw new TypeError("fetch failed", { cause });
+        }) as any;
+
+        const res = await api.configGet();
+        expect(res.status).toBe(0);
+        expect(res.error).toBe(`${PREFIX} (cause: ${described})`);
+      });
+
+      it("adds nothing when fetch gives no cause", async () => {
+        const api = await import("../api.js");
+        globalThis.fetch = vi.fn(async () => {
+          throw new TypeError("fetch failed");
+        }) as any;
+
+        expect((await api.configGet()).error).toBe(PREFIX);
+      });
     });
   });
 
@@ -2599,7 +2866,7 @@ describe("api", () => {
   describe("ETag cache bounds", () => {
     it("evicts the oldest entry once the cache exceeds 256 paths", async () => {
       // An agent walking a large config issues hundreds of distinct GETs in one
-      // session, so the FIFO drop fires in practice. A bug here either evicts a
+      // session, so the eviction fires in practice. A bug here either evicts a
       // live entry (spurious 412) or keeps a stale one (lost If-Match).
       const api = await import("../api.js");
       const calls: Array<{ path: string; ifMatch: string | null }> = [];
@@ -2626,6 +2893,35 @@ describe("api", () => {
       // Oldest was dropped; newest survived.
       expect(calls[0]?.ifMatch).toBe(null);
       expect(calls[1]?.ifMatch).toBe('"/config/evict-probe/p256 0badc0de0badc0de"');
+    });
+
+    // Re-reading a path moves it to the back of the eviction order. A Map keeps
+    // a re-set key at its FIRST position, so before the delete-then-set the
+    // path an agent keeps re-reading was the next one evicted.
+    it("moves a re-read path to the back of the eviction order", async () => {
+      const api = await import("../api.js");
+      const calls: Array<{ path: string; ifMatch: string | null }> = [];
+      globalThis.fetch = vi.fn(async (url: any, opts: any) => {
+        const method = opts?.method ?? "GET";
+        const path = new URL(String(url)).pathname;
+        calls.push({ path, ifMatch: opts?.headers?.["If-Match"] ?? null });
+        if (method === "GET") {
+          return new Response("{}", { status: 200, headers: { ETag: `"${path} 0badc0de0badc0de"` } });
+        }
+        return new Response("", { status: 200 });
+      }) as any;
+
+      for (let i = 0; i < 256; i++) await api.configGet(`lru-probe/p${i}`);
+      // Refresh p0, then add one more: p1 is now the oldest and goes, p0 stays.
+      await api.configGet("lru-probe/p0");
+      await api.configGet("lru-probe/p256");
+      calls.length = 0;
+
+      await api.configPatch("lru-probe/p0", { x: 1 });
+      await api.configPatch("lru-probe/p1", { x: 1 });
+
+      expect(calls[0]?.ifMatch).toBe('"/config/lru-probe/p0 0badc0de0badc0de"');
+      expect(calls[1]?.ifMatch).toBe(null);
     });
   });
 
@@ -2912,19 +3208,28 @@ describe("api", () => {
       expect(res.data).toBe(FAILED_BEHIND_A_200);
     });
 
-    // The success-side settle wait (see settleAdminRestart) is gated on `ok`, so
-    // a load that failed behind a 200 must skip it, as a 400 does. Real sockets:
-    // the wait only exists when fetch holds a keep-alive connection. The server
-    // never closes one, so a load that DOES settle waits out the whole 250 ms
-    // cap -- asserted here as the control, or "fast" would prove nothing.
-    it("does not run the config-change settle wait for a load that failed behind a 200", async () => {
+    // The settle wait (see settleAdminRestart) runs after ANY answered config
+    // change, not only a 2xx: a load that fails while provisioning has already
+    // restarted Caddy's admin endpoint before it answers -- and a load that
+    // failed behind a 200 is exactly that case. Real sockets: the wait only
+    // exists when fetch holds a keep-alive connection, and this server never
+    // closes one, so every settle waits out the whole cap. The cap is raised
+    // to 1000 ms so "waited" (>= 990) and "did not wait" (< 750, the read and
+    // the redirect) sit far apart on a loaded machine.
+    it("runs the settle wait after any answered config change, but not after a read or a redirect", async () => {
       const { createServer } = await import("node:http");
       let loadBody = "";
       const server = createServer((req, res) => {
         req.resume();
         req.on("end", () => {
-          const body = req.method === "GET" ? "{}" : loadBody;
-          res.writeHead(200, { "Content-Type": "text/plain", "Content-Length": Buffer.byteLength(body) });
+          if (req.url?.includes("//")) {
+            res.writeHead(301, { Location: "/config/apps/", "Content-Length": 0 });
+            res.end();
+            return;
+          }
+          const status = req.method === "PATCH" ? 500 : 200;
+          const body = req.method === "GET" ? "{}" : req.method === "PATCH" ? '{"error":"loading config"}' : loadBody;
+          res.writeHead(status, { "Content-Type": "text/plain", "Content-Length": Buffer.byteLength(body) });
           res.end(body);
         });
       });
@@ -2933,25 +3238,32 @@ describe("api", () => {
       process.env.CADDY_ADMIN_URL = `http://127.0.0.1:${port}`;
       try {
         const api = await import("../api.js");
+        api.__testing.setSettleCapMs(1000);
+        const timed = async <T>(call: () => Promise<T>): Promise<[T, number]> => {
+          const started = performance.now();
+          const result = await call();
+          return [result, performance.now() - started];
+        };
         // A read first, so fetch is holding a keep-alive socket to this origin.
-        expect((await api.configGet("apps")).ok).toBe(true);
+        const [read, readMs] = await timed(() => api.configGet("apps"));
 
         loadBody = FAILED_BEHIND_A_200;
-        let started = performance.now();
-        const failed = await api.loadConfig(caddyfile, "text/caddyfile");
-        const failedMs = performance.now() - started;
-
+        const [failed, failedMs] = await timed(() => api.loadConfig(caddyfile, "text/caddyfile"));
         loadBody = WARNINGS_JSON;
-        started = performance.now();
-        const applied = await api.loadConfig(caddyfile, "text/caddyfile");
-        const appliedMs = performance.now() - started;
+        const [applied, appliedMs] = await timed(() => api.loadConfig(caddyfile, "text/caddyfile"));
+        const [rejected, rejectedMs] = await timed(() => api.configPatch("apps/http", {}));
+        const [redirected, redirectedMs] = await timed(() => api.configPatch("apps//", {}));
 
+        expect(read.ok).toBe(true);
         expect(failed.ok).toBe(false);
         expect(applied.ok).toBe(true);
-        expect(appliedMs).toBeGreaterThanOrEqual(240);
-        // Below the 240 that counts as a settle wait above, not a tighter
-        // guess at how fast the request is: a load box can make it slow.
-        expect(failedMs).toBeLessThan(240);
+        expect(rejected.status).toBe(500);
+        expect(redirected.status).toBe(301);
+        expect(failedMs).toBeGreaterThanOrEqual(990);
+        expect(appliedMs).toBeGreaterThanOrEqual(990);
+        expect(rejectedMs).toBeGreaterThanOrEqual(990);
+        expect(readMs).toBeLessThan(750);
+        expect(redirectedMs).toBeLessThan(750);
       } finally {
         server.closeAllConnections();
         await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -3359,6 +3671,9 @@ describe("api", () => {
       ["a bare IPv4:port", "127.0.0.1:2019"],
       ["a port alone", ":2019"],
       ["a bare [IPv6]:port", "[::1]:2019"],
+      // Free text: exactly when the operator most needs the value echoed back
+      // to spot the typo, rather than a connect failure naming an origin.
+      ["an unparseable string", "not a url"],
     ])("rejects %s up front, naming the value, without retrying", async (_label, adminUrl) => {
       process.env.CADDY_ADMIN_URL = adminUrl;
       process.env.CADDY_MAX_RETRIES = "3";
@@ -3460,6 +3775,59 @@ describe("api", () => {
     // deployment concern and Caddy has no Windows named-pipe admin listener
     // (its admin address parser only knows unix/unixgram/unixpacket and fd),
     // so there is nothing to gain from a named-pipe variant here.
+    // The deadline firing AFTER the response has started: destroying the
+    // request then also fails the response with node:http's generic "aborted"
+    // (code ECONNRESET), and sendViaUnixSocket must still reject with the
+    // deadline -- otherwise a timed-out config change reads as a dropped
+    // connection, loses outcomeUnknown, and a GET loses its timeout message.
+    // Cross-platform: on Windows the transport is pointed at a named pipe,
+    // which node:http dials through the same `socketPath` option
+    // (`unix:////./pipe/<name>` parses to the socket path `//./pipe/<name>`).
+    it("reports a deadline that fires mid-body as the deadline, not as the aborted response", async () => {
+      const { createServer } = await import("node:http");
+      const { mkdtempSync, rmSync } = await import("node:fs");
+      const { tmpdir } = await import("node:os");
+      const { join } = await import("node:path");
+      const onWindows = process.platform === "win32";
+      const dir = onWindows ? undefined : mkdtempSync(join(tmpdir(), "cmcp-"));
+      const pipeName = `caddy-mcp-test-${process.pid}-${Date.now()}`;
+      const listenPath = dir ? join(dir, "s.sock") : `\\\\.\\pipe\\${pipeName}`;
+      const dialPath = dir ? listenPath : `//./pipe/${pipeName}`;
+      let requests = 0;
+      // Headers and part of the body go out at once; the rest never does.
+      const srv = createServer((req, res) => {
+        requests++;
+        req.resume();
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "1000" });
+        res.write('{"partial":');
+      });
+      await new Promise<void>((ok) => srv.listen(listenPath, ok));
+      try {
+        process.env.CADDY_ADMIN_URL = `unix://${dialPath}`;
+        process.env.CADDY_TIMEOUT = "150";
+        process.env.CADDY_LOAD_TIMEOUT = "200";
+        process.env.CADDY_MAX_RETRIES = "2";
+        const api = await import("../api.js");
+        globalThis.fetch = vi.fn(async () => {
+          throw new Error("fetch must not be used when CADDY_ADMIN_URL is a unix socket");
+        }) as any;
+
+        const write = await api.configPatch("apps/http", {});
+        expect(write.ok).toBe(false);
+        expect(write.status).toBe(0);
+        expect(write.outcomeUnknown).toBe(true);
+        expect(write.error).toMatch(/^Request timed out after 200ms -- the outcome is unknown/);
+        expect(requests).toBe(1);
+
+        const read = await api.configGet("apps");
+        expect(read.error).toBe("Request timed out after 150ms");
+      } finally {
+        srv.closeAllConnections();
+        await new Promise<void>((ok) => srv.close(() => ok()));
+        if (dir) rmSync(dir, { recursive: true, force: true });
+      }
+    }, 15000);
+
     describe.skipIf(process.platform === "win32")("against a live unix socket", () => {
       interface Captured {
         method?: string;
@@ -3928,21 +4296,23 @@ describe("api", () => {
 
     // The wait is for an event -- Caddy closing the pooled sockets -- not a
     // fixed delay. The server here closes them a couple of milliseconds after
-    // the response; a change must come back before the 250 ms cap. Bounded at
-    // the cap itself: a run that waits the cap out takes at least 250 ms plus
-    // the request, so anything tighter only costs headroom on a loaded machine.
+    // the response; a change must come back well before the cap. The cap is
+    // raised to 1000 ms for this test so a run that waited it out (>= 1000 ms)
+    // and one that woke on the close (a few ms) are 250 ms of headroom apart
+    // even on a loaded machine.
     it("reports a config change complete as soon as the pooled sockets are closed", async () => {
       process.env.CADDY_MAX_RETRIES = "0";
       const srv = await startServer("caddy");
       try {
         const api = await import("../api.js");
+        api.__testing.setSettleCapMs(1000);
         await api.configGet("apps");
 
         const started = performance.now();
         expect((await api.configPatch("apps/http", {})).ok).toBe(true);
         const elapsed = performance.now() - started;
 
-        expect(elapsed).toBeLessThan(250);
+        expect(elapsed).toBeLessThan(750);
         expect((await api.configGet("apps")).ok).toBe(true);
         expect(srv.received.map((r) => r.stale)).toEqual([false, false, false]);
       } finally {
@@ -3958,14 +4328,17 @@ describe("api", () => {
       const srv = await startServer("no-restart");
       try {
         const api = await import("../api.js");
+        // Raised from 250 ms so the lower bound (waited the cap) and the upper
+        // one (stopped AT the cap rather than hanging) are both far from noise.
+        api.__testing.setSettleCapMs(1000);
         await api.configGet("apps");
 
         const started = performance.now();
         expect((await api.loadConfig({ apps: {} })).ok).toBe(true);
         const elapsed = performance.now() - started;
 
-        expect(elapsed).toBeGreaterThanOrEqual(240);
-        expect(elapsed).toBeLessThan(2000);
+        expect(elapsed).toBeGreaterThanOrEqual(990);
+        expect(elapsed).toBeLessThan(3000);
         expect((await api.configGet("apps")).ok).toBe(true);
         expect(srv.received.map((r) => r.method)).toEqual(["GET", "POST", "GET"]);
       } finally {
@@ -4067,7 +4440,13 @@ describe("api", () => {
         const res = await write(api);
         expect(res.ok).toBe(false);
         expect(res.status).toBe(0);
-        expect(res.error).toBe(`Cannot connect to Caddy admin API at http://127.0.0.1:${srv.port} — is Caddy running?`);
+        // The prefix is the contract; the cause after it is whatever undici
+        // reports for the dropped socket.
+        expect(res.error).toMatch(
+          new RegExp(
+            `^Cannot connect to Caddy admin API at http://127\\.0\\.0\\.1:${srv.port} — is Caddy running\\? \\(cause: .+\\)$`,
+          ),
+        );
         expect(srv.received).toHaveLength(1);
       } finally {
         await srv.close();
@@ -4097,7 +4476,9 @@ describe("api", () => {
 
       expect(res.ok).toBe(false);
       expect(res.status).toBe(0);
-      expect(res.error).toBe(`Cannot connect to Caddy admin API at http://127.0.0.1:${port} — is Caddy running?`);
+      expect(res.error).toBe(
+        `Cannot connect to Caddy admin API at http://127.0.0.1:${port} — is Caddy running? (cause: connect ECONNREFUSED 127.0.0.1:${port})`,
+      );
       expect(attempts).toBe(3);
       // Backoff is 100 ms then 200 ms, plus at most 50 ms jitter each: ~400 ms of
       // sleeping. 2 s leaves room for slow connects on a loaded machine.
@@ -4203,11 +4584,34 @@ describe("settleAdminRestart when no dispatcher can be hooked", () => {
   const originalFetch = globalThis.fetch;
   const savedUrl = process.env.CADDY_ADMIN_URL;
   const savedRetries = process.env.CADDY_MAX_RETRIES;
-  let savedDispatchers: unknown[] = [];
+  // Property DESCRIPTORS, not values: a symbol this Node never set must be
+  // deleted again afterwards, not left behind as an own `undefined`, and a
+  // suite that itself runs under oam must get its real process.versions.oam
+  // back rather than lose it. Node defines the dispatcher symbols it does set
+  // as writable but NON-configurable, so those can only be written over (to
+  // undefined, then back to the saved value), never deleted.
+  let savedDispatchers: Array<PropertyDescriptor | undefined> = [];
+  let savedOam: PropertyDescriptor | undefined;
+  // The settle cap is raised from 250 ms so "waited the window" (>= 990) and
+  // "did not wait" (< 750) sit far apart under a loaded worker pool.
+  const CAP_MS = 1000;
+
+  const globals = globalThis as Record<symbol, unknown>;
+  const versions = process.versions as Record<string, string | undefined>;
+  function setOam(value: string | undefined): void {
+    if (value === undefined) delete versions.oam;
+    else Object.defineProperty(process.versions, "oam", { value, configurable: true, enumerable: true });
+  }
 
   beforeEach(() => {
-    savedDispatchers = KEYS.map((key) => (globalThis as Record<symbol, unknown>)[key]);
-    for (const key of KEYS) (globalThis as Record<symbol, unknown>)[key] = undefined;
+    savedDispatchers = KEYS.map((key) => Object.getOwnPropertyDescriptor(globalThis, key));
+    savedOam = Object.getOwnPropertyDescriptor(process.versions, "oam");
+    KEYS.forEach((key, i) => {
+      if (savedDispatchers[i]?.configurable === false) globals[key] = undefined;
+      else delete globals[key];
+    });
+    // Every test starts as plain Node; the oam ones opt in.
+    setOam(undefined);
     process.env.CADDY_ADMIN_URL = "http://localhost:2019";
     process.env.CADDY_MAX_RETRIES = "0";
     globalThis.fetch = vi.fn(async () => new Response("", { status: 200 })) as unknown as typeof fetch;
@@ -4216,10 +4620,14 @@ describe("settleAdminRestart when no dispatcher can be hooked", () => {
 
   afterEach(() => {
     KEYS.forEach((key, i) => {
-      (globalThis as Record<symbol, unknown>)[key] = savedDispatchers[i];
+      const descriptor = savedDispatchers[i];
+      if (!descriptor) delete globals[key];
+      else if (descriptor.configurable) Object.defineProperty(globalThis, key, descriptor);
+      else globals[key] = descriptor.value;
     });
+    if (savedOam) Object.defineProperty(process.versions, "oam", savedOam);
+    else delete versions.oam;
     globalThis.fetch = originalFetch;
-    delete (process.versions as Record<string, string | undefined>).oam;
     if (savedUrl !== undefined) process.env.CADDY_ADMIN_URL = savedUrl;
     else delete process.env.CADDY_ADMIN_URL;
     if (savedRetries !== undefined) process.env.CADDY_MAX_RETRIES = savedRetries;
@@ -4227,29 +4635,36 @@ describe("settleAdminRestart when no dispatcher can be hooked", () => {
     vi.resetModules();
   });
 
-  async function timedConfigChange(): Promise<number> {
+  async function timed(call: (api: typeof import("../api.js")) => Promise<{ ok: boolean }>): Promise<number> {
     const api = await import("../api.js");
+    api.__testing.setSettleCapMs(CAP_MS);
     const started = performance.now();
-    const res = await api.configPost("apps/http/servers/srv0/routes", { handle: [] });
-    expect(res.ok).toBe(true);
+    await call(api);
     return performance.now() - started;
   }
+  const configChange = (api: typeof import("../api.js")) => api.configPost("apps/http/servers/srv0/routes", {});
 
   it("waits the fixed settle window after a config change on oam", async () => {
-    Object.defineProperty(process.versions, "oam", { value: "0.18.0", configurable: true, enumerable: true });
-    expect(await timedConfigChange()).toBeGreaterThanOrEqual(240);
+    setOam("0.18.0");
+    expect(await timed(configChange)).toBeGreaterThanOrEqual(CAP_MS - 10);
+  });
+
+  // A load that fails while provisioning has already restarted the admin
+  // endpoint before Caddy answers, so a failure settles like a success.
+  it("waits the fixed settle window after a config change Caddy rejected, on oam", async () => {
+    setOam("0.18.0");
+    globalThis.fetch = vi.fn(
+      async () => new Response('{"error":"loading new config: unknown module"}', { status: 500 }),
+    ) as unknown as typeof fetch;
+    expect(await timed(configChange)).toBeGreaterThanOrEqual(CAP_MS - 10);
   });
 
   it("does not wait on a non-oam runtime whose dispatcher cannot be hooked", async () => {
-    // 240: the line the oam test above uses for "waited the 250 ms window".
-    expect(await timedConfigChange()).toBeLessThan(240);
+    expect(await timed(configChange)).toBeLessThan(750);
   });
 
   it("does not wait after a read, even on oam", async () => {
-    Object.defineProperty(process.versions, "oam", { value: "0.18.0", configurable: true, enumerable: true });
-    const api = await import("../api.js");
-    const started = performance.now();
-    expect((await api.configGet("apps")).ok).toBe(true);
-    expect(performance.now() - started).toBeLessThan(240);
+    setOam("0.18.0");
+    expect(await timed((api) => api.configGet("apps"))).toBeLessThan(750);
   });
 });

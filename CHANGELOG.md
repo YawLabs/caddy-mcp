@@ -7,6 +7,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A path with an empty segment no longer turns a write into a silent read.**
+  `apps//http/...` (or a `caddy_config_by_id` subpath starting with `/`) made
+  Caddy's ServeMux answer 301, and fetch replayed the POST as a bodiless GET, so
+  an `append` reported success and appended nothing. Such paths are now refused
+  up front, and no admin request ever follows a redirect: any 3xx is an error
+  and is never retried.
+- **Route tools work on a server with no `routes` key.** `caddy_reverse_proxy`
+  and `caddy_add_route` used to fail with "cannot unmarshal object into ...
+  RouteList"; they now create the array.
+- **A portless `http://` upstream dials port 80**, instead of a dial with no
+  port that failed at request time.
+- **`caddy_remove_route` by index carries an `If-Match`** and refuses if the
+  routes changed between the read and the delete.
+- **Whole-config changes refuse when the current config cannot be read first**
+  (`caddy_load`, and root `caddy_config_set` / `caddy_config_delete` /
+  `caddy_config_by_id`), so the promised snapshot always exists. `caddy_revert`
+  apply deliberately still reverts in that case, since the read can fail while
+  Caddy restarts its admin listener, and warns that the replaced config was not
+  captured.
+- **Timed-out loads, reverts and root deletes now say where the admin endpoint
+  may have gone**, as root writes already did. A Caddyfile load warns when the
+  config it replaced had set `admin.listen`.
+- **`caddy_stop` is not retried** unless the first connection was refused, so a
+  stop whose answer was lost is no longer reported as a failure.
+- **"Cannot connect" errors carry their cause** (`ECONNREFUSED`, `ENOTFOUND`, a
+  TLS certificate error).
+- **`CADDY_API_TOKEN` is trimmed**; a stray newline used to fail every request.
+- **TLS label for a placeholder listen port** (`:{env.HTTPS_PORT}`) now matches
+  what Caddy does, and a server with no `listen` reads `listen: none` instead of
+  `default` (Caddy's JSON config has no default listener).
+- `caddy_metrics`: a filter that matches nothing on an OpenMetrics body says so
+  instead of returning `# EOF`.
+- `caddy_status` points at `caddy_tls status` when the ACME email is on an
+  issuer other than `policies[0].issuers[0]`, and reports a non-object
+  `apps/http/servers` as malformed.
+- `caddy_adapt` warnings print as `file:line (directive): message`, with no
+  `unknown:` label.
+- `caddy://config` shows `null` for a Caddy with no config, instead of `{}`.
+- Snapshot directory: the newest 10 *valid* snapshots are kept; invalid files no
+  longer take slots or get valid snapshots pruned.
+- The settle wait after a config change runs after any answered change, not only
+  a 2xx.
+- The launcher prints no sandbox warnings under `CADDY_MCP_RUNTIME=node`.
+- `scripts/runtime.mjs` honours `OAM_INSTALL_DIR`, as the launcher does.
+
+### Added
+- `caddy_add_route` takes optional `id` (written as `@id`) and `group`.
+
+### Changed
+- Server names, route `@id`s, `caddy_config_by_id` ids and `caddy_pki` CA ids may
+  contain dots (`api.v2`), but not be made only of dots.
+- `from: "/"` writes a catch-all route with no matcher; it used to match only the
+  literal root path.
+- A successful `caddy_revert` apply reports the replaced config as snapshot [0]
+  and the applied snapshot's new index.
+- `caddy_load` skips a snapshot identical to snapshot [0], and refuses a JSON
+  object passed with `format: "caddyfile"`.
+- `caddy_list_routes` caps long host lists, upstream lists and expressions.
+- `caddy://` resources use the SDK's `registerResource`.
+- `caddy_config_by_id` documents its Caddy 2.8.0 floor for `set` / `delete`.
+
+### Internal
+- Tests: launcher sandbox, discovery, version-gate and spawn-failure suites run
+  on Windows; temp dirs are cleaned up; the api suite resets its ETag cache and
+  no longer sleeps through real retry backoff.
+- `release.sh`: one previous-tag lookup, `PKG_NAME` read once, dead
+  `DEFER_PUBLISH_TO_CI` removed. Lint covers `tsup.config.ts` and
+  `vitest.config.ts`. Shared version helpers in `scripts/lib/versions.mjs`.
+
 ## [2.6.5] — 2026-11-29
 
 ### Changed

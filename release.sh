@@ -67,11 +67,24 @@ changelog_dash() {
   if [ -n "$d" ]; then printf '%s' "$d"; else printf '%s' '--'; fi
 }
 
-# The tag this release is compared against: the newest v* tag reachable from
-# HEAD other than this release's own (a re-run after tagging must not compare
-# the version with itself). Empty on a first release.
-changelog_prev_tag() {
-  git describe --tags --abbrev=0 --match 'v*' --exclude "v${VERSION}" 2>/dev/null || true
+# The tag this release is compared against, for both the CHANGELOG entry and
+# step 6's fallback release notes: the HIGHEST-VERSIONED vX.Y.Z tag reachable
+# from HEAD, other than this release's own (a re-run after tagging must not
+# compare the version with itself). Empty on a first release.
+#
+# One method for both callers -- they used to differ (git describe here, a
+# version sort over ALL tags in step 6), so the CHANGELOG and the release page
+# could name different previous releases. Why this one:
+#   * reachable from HEAD (--merged), so `<prev>..HEAD` is a real ancestry
+#     range -- a version sort over every tag can pick one from a branch this
+#     release never merged, and the range then lists the wrong commits;
+#   * version-sorted rather than git describe's "nearest by topology", so a
+#     merge that brings an older tag closer to HEAD than the last release
+#     cannot win;
+#   * only plain vX.Y.Z tags, the only shape this script ever creates.
+prev_release_tag() {
+  git tag --merged HEAD --sort=-v:refname --list 'v*' 2>/dev/null \
+    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "v${VERSION}" | head -1 || true
 }
 
 # The body of a generated entry: one bullet per commit subject since the
@@ -112,7 +125,7 @@ changelog_update_links() {
 promote_changelog() {
   [ -f CHANGELOG.md ] || return 0
   local prev
-  prev=$(changelog_prev_tag)
+  prev=$(prev_release_tag)
   if changelog_nonempty "$(changelog_section "$VERSION")"; then
     info "CHANGELOG.md already has an entry for v${VERSION}"
     changelog_update_links "$prev"
@@ -171,7 +184,7 @@ release_notes() {
   fi
 }
 
-# True when npm itself serves @yawlabs/caddy-mcp@${VERSION}: a 200 from the
+# True when npm itself serves ${PKG_NAME}@${VERSION}: a 200 from the
 # per-version document, the exact URL the MCP Registry's validator fetches. NOT
 # `npm view`: that reads the whole packument, which registry.npmjs.org serves
 # from Cloudflare's edge for up to 300 s (Cache-Control: public, max-age=300;
@@ -185,10 +198,10 @@ npm_version_live() {
   if command -v curl >/dev/null 2>&1; then
     code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
       -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' \
-      "https://registry.npmjs.org/@yawlabs%2Fcaddy-mcp/${VERSION}?_=$(date +%s)${RANDOM}" 2>/dev/null || true)
+      "https://registry.npmjs.org/${PKG_NAME_URL}/${VERSION}?_=$(date +%s)${RANDOM}" 2>/dev/null || true)
     [ "$code" = "200" ]
   else
-    [ "$(npm view "@yawlabs/caddy-mcp@${VERSION}" version --prefer-online 2>/dev/null || echo "")" = "$VERSION" ]
+    [ "$(npm view "${PKG_NAME}@${VERSION}" version --prefer-online 2>/dev/null || echo "")" = "$VERSION" ]
   fi
 }
 
@@ -266,6 +279,12 @@ command -v gh >/dev/null   || fail "gh CLI not installed"
 command -v jq >/dev/null   || fail "jq not installed"
 
 CURRENT_VERSION=$(node -p "require('./package.json').version")
+# Read once: unlike the version, the package name is never written by this
+# script, so it cannot change mid-run. Used by every npm read and message below.
+PKG_NAME=$(node -p "require('./package.json').name")
+[ -n "$PKG_NAME" ] || fail "package.json has no name"
+# The registry's per-version URL escapes the scope slash: @yawlabs%2Fpkg.
+PKG_NAME_URL="${PKG_NAME/\//%2F}"
 
 if [ "$IS_CI" != "true" ]; then
   [ -z "$(git status --porcelain)" ] || fail "Working directory not clean -- commit or stash changes before releasing"
@@ -274,8 +293,8 @@ if [ "$IS_CI" != "true" ]; then
   # got. (CI checks out the tag detached, so this is local-only.)
   CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
   [ "$CURRENT_BRANCH" = "main" ] || fail "On branch '$CURRENT_BRANCH' -- releases are cut from main. Check out main and re-run."
-  # The CI-mode branches (this one, the resume check and the hand-off in step
-  # 5, DEFER_PUBLISH_TO_CI) are inert in this repo until a
+  # The CI-mode branches (this one, and the resume check and the hand-off in
+  # step 5) are inert in this repo until a
   # .github/workflows/release.yml exists. Kept so release.sh stays in step with
   # the sibling @yawlabs repos it is shared with.
   #
@@ -286,11 +305,9 @@ if [ "$IS_CI" != "true" ]; then
   if [ ! -f .github/workflows/release.yml ]; then
     npm whoami >/dev/null 2>&1 || fail "npm is not authenticated. The automation token in ~/.npmrc is missing or dead -- replace it with a new automation token from npmjs.com (Access Tokens -> Generate -> Automation). Do NOT run 'npm login --auth-type=web': it overwrites the automation token with a 2FA-bound web session."
   elif ! npm whoami >/dev/null 2>&1; then
-    warn "No local npm session, but .github/workflows/release.yml exists -- step 5 will defer publish to CI on tag push."
-    DEFER_PUBLISH_TO_CI=1
+    warn "No local npm session, but .github/workflows/release.yml exists -- fine if that workflow publishes on tag push (step 5 hands off to CI when release.yml runs npm publish); if it does not, step 5's local publish will fail."
   fi
 fi
-: "${DEFER_PUBLISH_TO_CI:=0}"
 
 if [ "$CURRENT_VERSION" = "$VERSION" ]; then
   info "Resuming release v${VERSION}"
@@ -349,7 +366,7 @@ else
 fi
 
 # --- Live-Caddy admin-API semantics gate -------------------------------------
-# The 9 tests in src/tests/integration.test.ts are the ONLY thing pinning the
+# The tests in src/tests/integration.test.ts are the ONLY thing pinning the
 # Caddy contracts this server is built on: PUT at an array index INSERTS (it
 # never replaces), PATCH is the verb that replaces an @id in place, a stale
 # If-Match yields 412, and Node's fetch needs a matching Origin to clear Caddy's
@@ -519,9 +536,8 @@ step 5 "Publish to npm"
 #                                       verify npm serves it. Workstation MUST
 #                                       NOT also publish -- stale ~/.npmrc fails
 #                                       E404, valid one races CI for the same
-#                                       version. CI is authoritative. (Replaces
-#                                       the previous DEFER_PUBLISH_TO_CI=1
-#                                       manual flag; detection is now automatic.)
+#                                       version. CI is authoritative. Detected
+#                                       from release.yml itself; no flag.
 #   3. IS_CI=false + no CI publish   -> Workstation IS the publisher. Try locally
 #      path                             with EOTP retry for fresh WebAuthn sessions.
 if npm_version_live; then
@@ -546,7 +562,7 @@ elif [ "$IS_CI" = "true" ]; then
   # with id-token: write). Locally the flag aborts the publish with
   # "Automatic provenance generation not supported for provider: null".
   npm publish --access public --provenance
-  info "Published @yawlabs/caddy-mcp@${VERSION} to npm (with provenance)"
+  info "Published ${PKG_NAME}@${VERSION} to npm (with provenance)"
 elif [ -f ".github/workflows/release.yml" ] && grep -q "npm publish\|NODE_AUTH_TOKEN" .github/workflows/release.yml; then
   info "CI release.yml fires on v* tag push -- workstation hands off to CI"
   # Verify the tag landed on origin BEFORE looking up the CI run. A local
@@ -584,9 +600,9 @@ elif [ -f ".github/workflows/release.yml" ] && grep -q "npm publish\|NODE_AUTH_T
     sleep 6
   done
   if [ "$NPM_NOW" = "$VERSION" ]; then
-    info "Published @yawlabs/caddy-mcp@${VERSION} via CI Release run $RUN_ID"
+    info "Published ${PKG_NAME}@${VERSION} via CI Release run $RUN_ID"
   else
-    warn "CI Release run $RUN_ID succeeded but npm still does not serve @yawlabs/caddy-mcp@${VERSION} after 600s. Likely registry propagation lag -- verify with 'curl -sSI https://registry.npmjs.org/@yawlabs%2Fcaddy-mcp/${VERSION}' (200 = live) in a minute. Publish is authoritative on CI's exit code."
+    warn "CI Release run $RUN_ID succeeded but npm still does not serve ${PKG_NAME}@${VERSION} after 600s. Likely registry propagation lag -- verify with 'curl -sSI https://registry.npmjs.org/${PKG_NAME_URL}/${VERSION}' (200 = live) in a minute. Publish is authoritative on CI's exit code."
   fi
 else
   # Workstation IS the publisher (no CI fallback). WebAuthn-fresh sessions can
@@ -643,9 +659,9 @@ else
     sleep 30
   done
   if [ "$NPM_ALREADY_THERE" = "true" ]; then
-    warn "npm already holds @yawlabs/caddy-mcp@${VERSION} (its E403 said so) though the pre-publish read did not show it -- treating the publish as done"
+    warn "npm already holds ${PKG_NAME}@${VERSION} (its E403 said so) though the pre-publish read did not show it -- treating the publish as done"
   else
-    info "Published @yawlabs/caddy-mcp@${VERSION} to npm (workstation)"
+    info "Published ${PKG_NAME}@${VERSION} to npm (workstation)"
   fi
 fi
 
@@ -653,7 +669,7 @@ step 6 "Create GitHub release"
 if gh release view "v${VERSION}" >/dev/null 2>&1; then
   info "GitHub release v${VERSION} already exists -- skipping"
 else
-  PREV_TAG=$(git tag --sort=-v:refname | grep -A1 "^v${VERSION}$" | tail -1)
+  PREV_TAG=$(prev_release_tag)
   NOTES=$(release_notes "$PREV_TAG")
   # --notes-file, not --notes: the body is a whole CHANGELOG section, and
   # passing that as a command-line ARGUMENT exceeds the ~32kB CreateProcess
@@ -702,7 +718,6 @@ if [ "${SKIP_NPM_WAIT:-}" = "1" ]; then
 elif ! command -v curl >/dev/null 2>&1; then
   warn "curl not found -- skipping the npm propagation wait; step 7 may 404 on a fresh publish"
 else
-  PKG_NAME=$(node -p "require('./package.json').name")
   # 600 s: the @yawlabs/fetch-mcp 0.8.2 release (2026-09-29) spent 295 s of
   # the 300 s this used to be waiting for npm to serve its new version.
   NPM_WAIT_TIMEOUT_S=${NPM_WAIT_TIMEOUT_S:-600}
@@ -959,7 +974,7 @@ else
       if [ "$MCP_MAY_HAVE_LANDED" = true ]; then MCP_GATEWAY_RETRIED=true; fi
       warn "MCP Registry ${MCP_NO_ANSWER} -- waiting ${MCP_WAIT}s, then attempt $((MCP_ATTEMPT + 1)) of ${MCP_MAX_ATTEMPTS}"
     else
-      warn "MCP Registry cannot see @yawlabs/caddy-mcp@${VERSION} on npm yet -- waiting ${MCP_WAIT}s, then attempt $((MCP_ATTEMPT + 1)) of ${MCP_MAX_ATTEMPTS}"
+      warn "MCP Registry cannot see ${PKG_NAME}@${VERSION} on npm yet -- waiting ${MCP_WAIT}s, then attempt $((MCP_ATTEMPT + 1)) of ${MCP_MAX_ATTEMPTS}"
     fi
     sleep "$MCP_WAIT"
     # A fresh registry token before every retry: tokens last 5 minutes, and an
@@ -999,14 +1014,14 @@ for i in $(seq 1 120); do
   if npm_version_live; then LIVE_VERSION="$VERSION"; break; fi
   if [ "$i" -lt 120 ]; then sleep 5; fi
 done
-[ "$LIVE_VERSION" = "$VERSION" ] && info "npm: @yawlabs/caddy-mcp@${LIVE_VERSION}" || warn "npm: not yet visible (registry propagating)"
+[ "$LIVE_VERSION" = "$VERSION" ] && info "npm: ${PKG_NAME}@${LIVE_VERSION}" || warn "npm: not yet visible (registry propagating)"
 GH_TAG=$(gh release view "v${VERSION}" --json tagName --jq '.tagName' 2>/dev/null || echo "")
 [ "$GH_TAG" = "v${VERSION}" ] && info "GitHub: ${GH_TAG}" || warn "GitHub release: not found"
 
 # In CI, attestations are attached because we publish with --provenance. A
 # missing attestation means the OIDC step regressed; it's a CI-only check.
 if [ "$IS_CI" = "true" ]; then
-  ATTEST=$(npm view "@yawlabs/caddy-mcp@${VERSION}" dist.attestations.provenance.predicateType 2>/dev/null || echo "")
+  ATTEST=$(npm view "${PKG_NAME}@${VERSION}" dist.attestations.provenance.predicateType 2>/dev/null || echo "")
   if [ -n "$ATTEST" ]; then
     info "provenance attestation: $ATTEST"
   else
@@ -1015,4 +1030,4 @@ if [ "$IS_CI" = "true" ]; then
 fi
 
 echo -e "\n${GREEN}  v${VERSION} released successfully!${NC}"
-echo -e "${GREEN}  npm i @yawlabs/caddy-mcp@${VERSION}${NC}\n"
+echo -e "${GREEN}  npm i ${PKG_NAME}@${VERSION}${NC}\n"

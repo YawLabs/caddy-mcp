@@ -1,7 +1,8 @@
 import { startServer, version } from "./server.js";
 
 // Print version and exit before starting the stdio server, so the packaged
-// single-file binary (and the CI smoke test) can probe it with `--version`.
+// single-file binary can be probed with `--version` -- scripts/stage-release-asset.mjs
+// refuses to stage a binary whose `--version` is not package.json's.
 const subcommand = process.argv[2];
 if (subcommand === "--version" || subcommand === "-V") {
   process.stdout.write(`caddy-mcp ${version}\n`);

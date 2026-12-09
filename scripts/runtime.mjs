@@ -8,7 +8,7 @@
 //
 // Discovery order:
 //   1. $OAM_BIN                   -- explicit path wins (CI images, non-PATH installs)
-//   2. the installed locations    -- ~/.oam/bin, %LOCALAPPDATA%\oam\bin
+//   2. the installed locations    -- $OAM_INSTALL_DIR, %LOCALAPPDATA%\oam\bin, ~/.oam/bin
 //   3. `oam` on PATH
 //   4. null                       -- caller falls back to Node
 //
@@ -43,6 +43,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, sep } from "node:path";
+import { compareVersions } from "./lib/versions.mjs";
 
 const isWin = process.platform === "win32";
 const exeName = isWin ? "oam.exe" : "oam";
@@ -71,18 +72,16 @@ function bannerVersion(text) {
   return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
-function atLeast(v, floor) {
-  for (let i = 0; i < 3; i++) {
-    if (v[i] !== floor[i]) return v[i] > floor[i];
-  }
-  return true;
-}
-
 /**
  * The per-user locations oamjs.org's installers write to. Both forms are
  * checked on Windows: the installer defaults to %LOCALAPPDATA%\oam\bin there,
  * but oam's own docs name ~/.oam/bin first and OAM_INSTALL_DIR can put it
  * either place, so checking only one silently misses a real install.
+ *
+ * $OAM_INSTALL_DIR itself comes first: it is where the installer was TOLD to
+ * put oam, so it beats the defaults. Same order and same shape (the executable
+ * directly inside that directory) as the launcher's discoverOamPaths in
+ * bin/caddy-mcp.mjs -- the two must agree on which install is "the" install.
  */
 function installedCandidates() {
   const home = homedir();
@@ -90,6 +89,7 @@ function installedCandidates() {
   if (isWin) {
     paths.unshift(join(process.env.LOCALAPPDATA ?? join(home, "AppData", "Local"), "oam", "bin", exeName));
   }
+  if (process.env.OAM_INSTALL_DIR) paths.unshift(join(process.env.OAM_INSTALL_DIR, exeName));
   return paths;
 }
 
@@ -98,12 +98,16 @@ function installedCandidates() {
  *
  * bin/caddy-mcp.mjs carries its OWN discovery, and the two are deliberately not
  * shared: this one walks the full PATHEXT on Windows, the launcher's is
- * restricted to `.exe`. Node cannot spawn a .cmd/.bat without `shell: true`,
- * and the launcher names a skipped shim on stderr, so its discovery collects
- * only what it can execute -- a collected shim would just fail its version
- * probe and add a misleading "could not be run" note. Here the candidate is
- * probed with execFileSync before it is returned (see findOam below), so a shim
- * that cannot be run is dropped anyway and a wider walk only ever finds more.
+ * restricted to `.exe`. Node cannot spawn a .cmd/.bat without `shell: true`
+ * (execFileSync throws EINVAL on current Node -- see scripts/lint.mjs's
+ * npmCliPath), and the launcher names a skipped shim on stderr, so its
+ * discovery collects only what it can execute -- a collected shim would just
+ * fail its version probe and add a misleading "could not be run" note. Here
+ * every candidate is probed with execFileSync inside a try (see findOam below),
+ * so an oam.cmd / oam.bat shim is collected, throws EINVAL, and is skipped like
+ * any broken candidate: the wider walk costs one failed probe per shim and
+ * gains nothing, but it cannot pick a shim or fail the caller. Kept as-is
+ * rather than narrowed so the two discovery paths stay as documented.
  * The launcher also asks EVERY candidate for its version and takes the newest;
  * this returns the first that runs (and, when a `min` is passed, meets it).
  * Keep them separate.
@@ -187,7 +191,7 @@ export function findOam({ require = false, min } = {}) {
       });
       // Runs, but is not oam (node, some other tool on PATH): try the next one.
       if (!isOamBanner(out)) continue;
-      if (min && !atLeast(bannerVersion(out), min)) {
+      if (min && compareVersions(bannerVersion(out), min) < 0) {
         belowFloor.push(`${out.trim()} (${cmd})`);
         continue;
       }

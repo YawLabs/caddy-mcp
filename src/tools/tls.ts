@@ -95,8 +95,9 @@ function deepClone<T>(v: T): T {
 }
 
 /**
- * Apply email/ca patch to a deep copy of an existing apps/tls config that already
- * contains automation.policies[0].issuers[0]. Caller must have validated the shape.
+ * Apply the email / ca / profile fields to a deep copy of an existing apps/tls config
+ * that already contains automation.policies[0].issuers[0]. Caller must have validated
+ * the shape.
  */
 function mergeIssuerFields(existing: Record<string, unknown>, fields: IssuerFields) {
   const merged = deepClone(existing);
@@ -110,6 +111,35 @@ function mergeIssuerFields(existing: Record<string, unknown>, fields: IssuerFiel
 }
 
 /**
+ * Walk `policies[0].issuers[0]` -- the one issuer every set_* action writes -- from an
+ * `apps/tls.automation.policies` value of unknown shape. Returns the issuer, or the
+ * first step of the path that is missing or not the right type.
+ *
+ * Shared by the write path (validateIssuerShape, below) and caddy_status's ACME-email
+ * read in operational.ts, so the two can never disagree about which issuer counts.
+ */
+export function firstPolicyIssuer(
+  policies: unknown,
+): { ok: true; issuer: Record<string, unknown> } | { ok: false; error: string } {
+  if (!Array.isArray(policies) || policies.length === 0) {
+    return { ok: false, error: "apps/tls.automation.policies is missing, not an array, or empty" };
+  }
+  const policy0 = policies[0];
+  if (!isPlainObject(policy0)) {
+    return { ok: false, error: "apps/tls.automation.policies[0] is not an object" };
+  }
+  const issuers = policy0.issuers;
+  if (!Array.isArray(issuers) || issuers.length === 0) {
+    return { ok: false, error: "apps/tls.automation.policies[0].issuers is missing, not an array, or empty" };
+  }
+  const issuer0 = issuers[0];
+  if (!isPlainObject(issuer0)) {
+    return { ok: false, error: "apps/tls.automation.policies[0].issuers[0] is not an object" };
+  }
+  return { ok: true, issuer: issuer0 };
+}
+
+/**
  * Validate that an existing apps/tls config has the path we need to merge into:
  * automation.policies[0].issuers[0] must be a non-null plain object.
  * Returns null if shape is OK, or a specific error message naming the missing sub-path.
@@ -119,23 +149,8 @@ function validateIssuerShape(tls: Record<string, unknown>): string | null {
   if (!isPlainObject(automation)) {
     return "apps/tls.automation is missing or not an object";
   }
-  const policies = (automation as Record<string, unknown>).policies;
-  if (!Array.isArray(policies) || policies.length === 0) {
-    return "apps/tls.automation.policies is missing, not an array, or empty";
-  }
-  const policy0 = policies[0];
-  if (!isPlainObject(policy0)) {
-    return "apps/tls.automation.policies[0] is not an object";
-  }
-  const issuers = (policy0 as Record<string, unknown>).issuers;
-  if (!Array.isArray(issuers) || issuers.length === 0) {
-    return "apps/tls.automation.policies[0].issuers is missing, not an array, or empty";
-  }
-  const issuer0 = issuers[0];
-  if (!isPlainObject(issuer0)) {
-    return "apps/tls.automation.policies[0].issuers[0] is not an object";
-  }
-  return null;
+  const walk = firstPolicyIssuer(automation.policies);
+  return walk.ok ? null : walk.error;
 }
 
 /** The issuer module that `email` / `ca` / `profile` actually belong to. */

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -213,8 +213,14 @@ describe("update-manifests renderFormula", () => {
 // whose --version is not package.json's, or a skipped rebuild ships an old
 // binary under the new version. Run as a subprocess against a copy of the script
 // in a scratch repo layout, so the real bin/ and dist-release/ are not touched.
-// The "binary" is a copy of this Node, whose --version ("v22.x.y") the script
-// parses like the real one's "caddy-mcp x.y.z".
+// The "binary" is this Node, whose --version ("v22.x.y") the script parses like
+// the real one's "caddy-mcp x.y.z".
+//
+// THE SLOW ONE in this file: node is ~100 MB, and the staging step under test
+// copies and hashes it in full. A tiny fake will not do -- the script runs the
+// binary with execFileSync, which on Windows needs a real executable (a .cmd
+// shim throws EINVAL) -- so the fixture binary is hard-linked rather than copied
+// where the filesystem allows, and copied only as a fallback.
 describe("stage-release-asset refuses a stale binary", () => {
   const SLOW = 120_000;
   const stageScript = join(dirname(scriptPath), "stage-release-asset.mjs");
@@ -227,7 +233,13 @@ describe("stage-release-asset refuses a stale binary", () => {
     cpSync(stageScript, join(root, "scripts", "stage-release-asset.mjs"));
     const binDir = join(root, "bin", `${process.platform}-${process.arch}`);
     mkdirSync(binDir, { recursive: true });
-    cpSync(process.execPath, join(binDir, `caddy-mcp${ext}`));
+    const fixtureExe = join(binDir, `caddy-mcp${ext}`);
+    try {
+      linkSync(process.execPath, fixtureExe);
+    } catch {
+      // Another volume, or a filesystem without hard links.
+      cpSync(process.execPath, fixtureExe);
+    }
   }, SLOW);
 
   afterAll(() => {
@@ -235,6 +247,9 @@ describe("stage-release-asset refuses a stale binary", () => {
   });
 
   function stage(version: string): { status: number | null; stderr: string } {
+    // Each case starts from an empty dist-release/, so "stages nothing" below
+    // holds whatever order the cases run in.
+    rmSync(join(root, "dist-release"), { recursive: true, force: true });
     writeFileSync(
       join(root, "package.json"),
       JSON.stringify({ name: "@yawlabs/caddy-mcp", version, bin: { "caddy-mcp": "bin/caddy-mcp.mjs" } }),
@@ -439,6 +454,38 @@ describe("update-manifests updateManifestRepo", () => {
       expect(git(origin, "show", `main:${REL}`)).toBe("v2");
       expect(git(work, "stash", "list")).toBe("");
       expect(git(work, "status", "--porcelain")).toBe("");
+    },
+    SLOW,
+  );
+
+  it(
+    "pushes a manifest this repo never committed, after a run without --push staged it and origin added it too",
+    () => {
+      // The not-in-HEAD branch: `git checkout HEAD -- <rel>` has nothing to
+      // restore, so the leftover is dropped from the index (`git rm --cached`)
+      // and the tree instead. Left in place, the staged copy makes the pull
+      // refuse to bring origin's version of the same path in.
+      const NEW_REL = "bucket/new-tool.json";
+      const { root, origin, work } = scratch();
+      writeFileSync(join(work, NEW_REL), "v0\n");
+      git(work, "add", NEW_REL);
+      const other = join(root, "other");
+      cpSync(work, other, { recursive: true });
+      git(other, "reset", "-q", "--hard");
+      writeFileSync(join(other, NEW_REL), "v1.5\n");
+      git(other, "add", NEW_REL);
+      git(other, "commit", "-q", "-m", "new manifest from elsewhere");
+      git(other, "push", "-q", "origin", "main");
+
+      expect(updateManifestRepo(work, NEW_REL, "v2\n", push)).toBe("pushed");
+      expect(git(origin, "show", `main:${NEW_REL}`)).toBe("v2");
+      expect(git(origin, "log", "--format=%s", "main").split("\n")).toEqual([
+        "caddy-mcp 2.0.0",
+        "new manifest from elsewhere",
+        "seed",
+      ]);
+      expect(git(work, "status", "--porcelain")).toBe("");
+      expect(git(work, "stash", "list")).toBe("");
     },
     SLOW,
   );

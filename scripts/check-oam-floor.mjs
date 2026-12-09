@@ -32,9 +32,14 @@
  * offline machine into a failed release would just get switched off.
  */
 
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { compareVersions, isMainModule, parseVersion } from "./lib/versions.mjs";
+
+// Re-exported so existing importers of this module keep working; the one copy
+// lives in scripts/lib/versions.mjs.
+export { compareVersions, isMainModule, parseVersion };
 
 const args = process.argv.slice(2);
 const OFFLINE = args.includes("--offline");
@@ -99,18 +104,6 @@ const VERSION_RE = /(\d+)\.(\d+)\.(\d+)/g;
  * the launcher's diagnostic "this process is oam <host>, older than <floor>".
  */
 const HOST_VERSION = /\bis oam \d+\.\d+\.\d+, older than/g;
-
-export function parseVersion(text) {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(text.trim());
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
-}
-
-export function compareVersions(a, b) {
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-  }
-  return 0;
-}
 
 /** The source of truth: `const OAM_MIN = [x, y, z];` in the launcher. */
 export function readFloor(root) {
@@ -205,7 +198,7 @@ async function fetchLatestOam() {
  * non-empty value does NOT override -- it fails closed, and says why, so a
  * "yes" is not mistaken for a deliberate override that silently did nothing.
  */
-function allowStaleOam() {
+export function allowStaleOam() {
   const raw = (process.env.CADDY_MCP_ALLOW_STALE_OAM ?? "").trim();
   if (/^(1|true)$/i.test(raw)) return true;
   if (raw) console.error(`  CADDY_MCP_ALLOW_STALE_OAM=${JSON.stringify(raw)} is not 1 or true -- not overriding.`);
@@ -263,27 +256,6 @@ async function main() {
   }
 
   process.exit(failed ? 1 : 0);
-}
-
-/**
- * True when `argv1` (process.argv[1]) names the module at `moduleUrl`. Node
- * realpaths the main module's URL (unless --preserve-symlinks-main) but leaves
- * argv[1] as typed, so from a junctioned or symlinked checkout a raw compare of
- * the two was false: main() never ran and the script exited 0 in silence, which
- * reads as a pass. Both sides are realpath'd, so the answer holds with or
- * without --preserve-symlinks-main. Same idiom as yaw-mcp's
- * scripts/verify-oam-floor.mjs.
- */
-export function isMainModule(argv1, moduleUrl) {
-  if (!argv1) return false;
-  const real = (p) => {
-    try {
-      return realpathSync(p);
-    } catch {
-      return resolve(p);
-    }
-  };
-  return real(argv1) === real(fileURLToPath(moduleUrl));
 }
 
 // Only run when invoked directly, so the helpers above stay importable.

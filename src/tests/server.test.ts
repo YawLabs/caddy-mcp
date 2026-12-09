@@ -1,54 +1,19 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCaddyServer, version } from "../server.js";
+import { builtCliSkipReason, DIST_CLI, REPO_ROOT } from "./helpers/built-cli.js";
 
 const require_ = createRequire(import.meta.url);
 const pkg = require_("../../package.json") as { version: string };
 
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const DIST_CLI = join(REPO_ROOT, "dist", "index.js");
-
-/**
- * Why the built-CLI tests below cannot run, or undefined when they can.
- *
- * `npm test` does not build, so dist/index.js is whatever the last build left.
- * Run against a build older than the source, those tests exercise old code: a
- * regression passes them and a fix fails them. So a dist older than the newest
- * source file (src/tests excluded -- tests are not in the bundle) counts as
- * absent. mtime is a proxy: an edit-and-revert also marks dist stale, which
- * errs toward skipping, never toward testing old code.
- */
-function builtCliSkipReason(distCli: string, srcDir: string): string | undefined {
-  if (!existsSync(distCli)) return "dist/index.js is not built";
-  const builtAt = statSync(distCli).mtimeMs;
-  const testsDir = join(srcDir, "tests");
-  let newest: { path: string; mtimeMs: number } | undefined;
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (path !== testsDir) walk(path);
-      } else if (entry.isFile()) {
-        const { mtimeMs } = statSync(path);
-        if (!newest || mtimeMs > newest.mtimeMs) newest = { path, mtimeMs };
-      }
-    }
-  };
-  walk(srcDir);
-  if (newest && newest.mtimeMs > builtAt) {
-    return `dist/index.js is older than ${relative(dirname(srcDir), newest.path).replace(/\\/g, "/")} -- run npm run build`;
-  }
-  return undefined;
-}
-
+// See src/tests/helpers/built-cli.ts: a missing OR stale build skips.
 const BUILT_CLI_SKIP = builtCliSkipReason(DIST_CLI, join(REPO_ROOT, "src"));
 if (BUILT_CLI_SKIP) console.warn(`[server.test] skipping the built-CLI tests: ${BUILT_CLI_SKIP}`);
 /** Appended to the built-CLI describe names, so a skip says why in the report. */
@@ -103,11 +68,6 @@ describe("server assembly", () => {
   afterEach(async () => {
     await open?.close();
     open = undefined;
-  });
-
-  it("constructs without throwing", () => {
-    // Registration is where a malformed zod shape blows up.
-    expect(() => createCaddyServer()).not.toThrow();
   });
 
   it("serves tools/list over a real transport with all 18 tools", async () => {
@@ -303,15 +263,14 @@ describe("version resolution", () => {
   });
 
   it("reports the same version through the McpServer handshake", async () => {
-    const server = createCaddyServer();
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "caddy-mcp-test", version: "0.0.0" }, { capabilities: {} });
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
-
-    const info = client.getServerVersion();
-    expect(info?.name).toBe("caddy-mcp");
-    expect(info?.version).toBe(pkg.version);
-    await client.close();
+    const client = await connectedClient();
+    try {
+      const info = client.getServerVersion();
+      expect(info?.name).toBe("caddy-mcp");
+      expect(info?.version).toBe(pkg.version);
+    } finally {
+      await client.close();
+    }
   });
 
   // Runs only against a build at least as new as src/ (see builtCliSkipReason).

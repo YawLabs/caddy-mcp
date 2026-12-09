@@ -2,6 +2,8 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as api from "../api.js";
 import { formatResult } from "../format.js";
+import { NAME_PATTERN } from "./routes.js";
+import { firstPolicyIssuer } from "./tls.js";
 
 interface CaddyServerSummary {
   listen?: unknown;
@@ -15,20 +17,10 @@ interface CaddyAutoHttps {
   skip?: unknown;
 }
 
-interface CaddyTlsIssuer {
-  email?: unknown;
-  ca?: unknown;
-  module?: unknown;
-}
-
-interface CaddyTlsPolicy {
-  issuers?: unknown;
-}
-
 interface CaddyConfigShape {
   apps?: {
     http?: {
-      servers?: Record<string, CaddyServerSummary>;
+      servers?: unknown;
       http_port?: unknown;
       https_port?: unknown;
     };
@@ -70,6 +62,12 @@ function appPort(value: unknown, fallback: number): number {
  * Returns undefined for every shape Go reports an error for, because Caddy's
  * recovery path on that error throws the port away (`port = ""`) and re-parses,
  * which lands on port 0 -- so "Go errored" and "no port here" are one answer.
+ *
+ * That holds for every listen string Caddy will actually load, not for every
+ * string: when the recovery re-parse ALSO fails (`a]:80`, say), Caddy returns an
+ * error where this returns port 0. Such a config never runs -- `App.Validate`
+ * (app.go:392-400 at v2.11.4) refuses any listen address ParseNetworkAddress
+ * rejects -- so the difference cannot reach a label for a live server.
  */
 function splitPort(hostport: string): string | undefined {
   const i = hostport.lastIndexOf(":");
@@ -90,10 +88,19 @@ function splitPort(hostport: string): string | undefined {
 /**
  * The port range one Caddy listen string resolves to, mirroring
  * `caddy.ParseNetworkAddress` (listeners.go:315-374 at v2.11.4). Returns
- * undefined exactly where Caddy returns an error, because
+ * undefined where Caddy returns an error, because
  * `listenersUseAnyPortOtherThan` (server.go:548-551) `continue`s past those
  * entries -- an unparseable listener contributes nothing rather than counting
  * as port 0.
+ *
+ * Exact for listen strings Caddy will load; a few it refuses parse here anyway:
+ * `a]:80` (see splitPort), a unix socket path with bad permission bits, and --
+ * on Caddy master, not 2.11.4 -- a range covering all 65536 ports (`:0-65535`)
+ * or a port token longer than 11 characters. `App.Validate` (app.go:392-400) rejects every one
+ * of them on load, so none can describe a running server.
+ *
+ * A placeholder in the port or network (`:{env.HTTPS_PORT}`) is the one
+ * unparseable shape that DOES load: describeServer handles it separately.
  *
  * Two shapes surprise people, and both used to be read wrong here:
  *   - The network is whatever precedes the FIRST '/', so `tcp/:443` is port 443
@@ -132,6 +139,43 @@ function parseUint16(s: string): number | undefined {
   if (!/^[0-9]+$/.test(s)) return undefined;
   const n = Number(s);
   return n <= 65535 ? n : undefined;
+}
+
+/**
+ * Whether a listen string's PORT (or network) is a placeholder, so the port it
+ * binds is decided at load time and cannot be read from the stored config.
+ *
+ * Caddy runs `repl.ReplaceOrErr` over srv.Listen in Provision (app.go:290-296 at
+ * v2.11.4), but GET /config returns the raw string. The two halves of the TLS
+ * decision see different strings:
+ *   - automaticHTTPSPhase1 runs BEFORE that replacement (app.go:200), so its
+ *     `listenersUseAnyPortOtherThan` parses the raw `:{env.P}`, fails, and skips
+ *     it. parseListenPortRange reproduces that, so the automatic-HTTPS branches
+ *     stay exact. Verified against Caddy 2.11.4: listen [":{env.TPORT}"] with
+ *     TPORT=38443 and a host matcher served plain HTTP and logged "server is
+ *     listening only on the HTTP port", where [":38443"] served TLS.
+ *   - app.go:535 decides useTLS per socket from the RESOLVED port. Verified
+ *     against 2.11.4: the same placeholder with tls_connection_policies [{}] and
+ *     http_port 38080 served plain HTTP at TPORT=38080 and TLS at TPORT=38444,
+ *     while GET /config returned [":{env.TPORT}"] both times.
+ *
+ * A placeholder only in the host (`{env.HOST}:443`, what Caddyfile `bind
+ * {env.HOST}` adapts to) leaves the port literal, so it does not count here.
+ */
+function placeholderInPortOrNetwork(entry: string): boolean {
+  if (!entry.includes("{")) return false;
+  const slash = entry.indexOf("/");
+  if (slash >= 0) {
+    const network = entry.slice(0, slash).trim().toLowerCase();
+    if (network.includes("{")) return true;
+    // unix* / fd* carry no port, so a placeholder in the path or fd number changes nothing here.
+    if (network.startsWith("unix") || network.startsWith("fd")) return false;
+  }
+  const rest = slash >= 0 ? entry.slice(slash + 1) : entry;
+  const colon = rest.lastIndexOf(":");
+  // No colon at all ("{env.ADDR}") means the whole address, port included, is
+  // whatever the placeholder resolves to.
+  return colon < 0 || rest.slice(colon + 1).includes("{");
 }
 
 /**
@@ -175,6 +219,7 @@ function hasQualifyingHost(routes: unknown[], skip: Set<string>): boolean {
  * it -- but the common victim is an ordinary `example.com:8443` site.
  *
  * Branch order mirrors autohttps.go:119-231 with app.go:535:
+ *   0. No listen addresses -> no sockets, so no TLS claim at all ("n/a").
  *   1. `tls_connection_policies: []` -> TLS OFF. Caddy compares the slice against
  *      nil (autohttps.go:138 and :230) and JSON `[]` unmarshals to a non-nil
  *      empty slice, so an empty array BLOCKS the policy Caddy would otherwise add
@@ -201,6 +246,11 @@ function hasQualifyingHost(routes: unknown[], skip: Set<string>): boolean {
  *
  * None of this shows up in GET /config: Caddy adds those policies in memory
  * while provisioning, so a reader of the stored config has to redo the rule.
+ *
+ * A placeholder in a listen PORT splits the two halves: branches 3-7 read the
+ * raw string exactly as Caddy does, but the per-socket step does not, so every
+ * label that goes through perListener becomes "unknown (placeholder in listen;
+ * ...)". See placeholderInPortOrNetwork.
  */
 function describeServer(
   rawValue: unknown,
@@ -258,23 +308,39 @@ function describeServer(
   // Only the policies-present branch can reach that arm: everything below it
   // sits behind `usesAnyPortOtherThan(httpPort)`, which is false whenever every
   // socket is http_port, so branch 4 ("off (HTTP only)") claims those first.
+  //
+  // A placeholder port (see placeholderInPortOrNetwork) is resolved before
+  // app.go:535 runs, so which socket lands on http_port is unknowable here:
+  // whatever the literal listeners say, name the label as unknown per listener.
+  const portPlaceholder = listen.some((e) => typeof e === "string" && placeholderInPortOrNetwork(e));
   const perListener = (label: string) =>
-    allSocketsOnHttpPort(httpPort)
-      ? "enabled (no listener gets TLS: all are on the HTTP port)"
-      : bindsPort(httpPort)
-        ? "mixed (TLS on non-HTTP listeners only)"
-        : label;
+    portPlaceholder
+      ? `unknown (placeholder in listen; ${label} except on a listener that resolves to the HTTP port)`
+      : allSocketsOnHttpPort(httpPort)
+        ? "enabled (no listener gets TLS: all are on the HTTP port)"
+        : bindsPort(httpPort)
+          ? "mixed (TLS on non-HTTP listeners only)"
+          : label;
 
+  // http_port === https_port is not refused by Caddy (app.go httpPort()/httpsPort()
+  // just return the configured values). Branch 4 then claims every listener on
+  // that shared port before branch 5 can, matching autohttps.go, which tests
+  // http_port first; app.go:535 likewise denies TLS on it even with policies.
   const tlsPolicies = raw.tls_connection_policies;
   let tls: string;
-  if (Array.isArray(tlsPolicies) && tlsPolicies.length === 0) {
+  if (listen.length === 0) {
+    // No listen addresses means no sockets at all -- see the `listen: none` note below.
+    tls = "n/a (no listeners)";
+  } else if (Array.isArray(tlsPolicies) && tlsPolicies.length === 0) {
     tls = "off (empty tls_connection_policies)";
   } else if (tlsPolicies) {
     tls = perListener("enabled");
   } else if (autoHttps.disable === true) {
     tls = "off (automatic HTTPS disabled)";
   } else if (!usesAnyPortOtherThan(httpPort)) {
-    tls = "off (HTTP only)";
+    // Exact even with a placeholder port: automaticHTTPSPhase1 reads the raw
+    // string, cannot parse it, and skips it, so no policy is ever added.
+    tls = portPlaceholder ? "off (HTTP only: automatic HTTPS skips a placeholder listen port)" : "off (HTTP only)";
   } else if (!usesAnyPortOtherThan(httpsPort)) {
     tls = perListener("auto (HTTPS)");
   } else if (hasQualifyingHost(routes, skip)) {
@@ -283,7 +349,15 @@ function describeServer(
     tls = "off (no host matchers)";
   }
 
-  const listenStr = listen.length > 0 ? listen.map(String).join(", ") : "default";
+  // An absent or empty `listen` binds NOTHING: the JSON http app has no default
+  // listen address. Server.Listen is a plain `json:"listen,omitempty"` slice
+  // (modules/caddyhttp/server.go), nothing in Provision fills it in, and Start
+  // opens one listener per entry (app.go:509 at v2.11.4), so zero entries is zero
+  // sockets. (The Caddyfile adapter always writes listen out, which is why this
+  // only shows up in hand-written JSON.) Verified against Caddy 2.11.4: a server
+  // with routes but no listen loaded, logged "server running" with no address,
+  // and nothing answered on :80, :443, :2015 or :8080.
+  const listenStr = listen.length > 0 ? listen.map(String).join(", ") : "none";
   return `${routes.length} route(s), listen: ${listenStr}, TLS: ${tls}`;
 }
 
@@ -371,21 +445,43 @@ export function applyMetricsControls(raw: string, filter: string | undefined, ma
 }
 
 /**
- * Read the ACME email strictly from `policies[0].issuers[0].email`, mirroring the
- * write path in `caddy_tls set_email`. Returns undefined if any step of the path is
- * missing or non-conforming, so the read can never report an email that
- * `set_email` would not actually update.
+ * Whether a metrics body carries nothing but blank lines and `# EOF` markers.
+ * An OpenMetrics body ends in `# EOF`, which the filter keeps unconditionally,
+ * so a filter that matched nothing leaves exactly that line behind.
  */
-function findAcmeEmail(policies: unknown): string | undefined {
-  if (!Array.isArray(policies) || policies.length === 0) return undefined;
-  const rawPolicy = policies[0];
-  if (!rawPolicy || typeof rawPolicy !== "object" || Array.isArray(rawPolicy)) return undefined;
-  const policy = rawPolicy as CaddyTlsPolicy;
-  if (!Array.isArray(policy.issuers) || policy.issuers.length === 0) return undefined;
-  const rawIssuer = policy.issuers[0];
-  if (!rawIssuer || typeof rawIssuer !== "object" || Array.isArray(rawIssuer)) return undefined;
-  const issuer = rawIssuer as CaddyTlsIssuer;
-  return typeof issuer.email === "string" ? issuer.email : undefined;
+function isEmptyExposition(text: string): boolean {
+  return text.split("\n").every((line) => {
+    const t = line.trim();
+    return t === "" || t === "# EOF";
+  });
+}
+
+/**
+ * The ACME email line for caddy_status, read strictly from
+ * `policies[0].issuers[0].email` -- the one issuer `caddy_tls set_email` writes, walked
+ * by the same helper -- so the line never reports an email set_email would not update.
+ *
+ * When that issuer has none but some other issuer does, say so rather than print
+ * nothing: silence read as "no ACME email anywhere" on a config that has one.
+ */
+function acmeEmailLine(policies: unknown): string | undefined {
+  const walk = firstPolicyIssuer(policies);
+  if (walk.ok && typeof walk.issuer.email === "string") return `ACME email: ${walk.issuer.email}`;
+  const elsewhere =
+    Array.isArray(policies) &&
+    policies.some(
+      (p) =>
+        isRecord(p) &&
+        Array.isArray(p.issuers) &&
+        p.issuers.some((i) => isRecord(i) && typeof i.email === "string" && i.email !== ""),
+    );
+  return elsewhere
+    ? "ACME email: not on policies[0].issuers[0], but another issuer sets one (see caddy_tls status)"
+    : undefined;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 export function registerOperationalTools(server: McpServer) {
@@ -399,8 +495,11 @@ export function registerOperationalTools(server: McpServer) {
       if (!res.ok) return formatResult(res);
 
       const config = res.data ?? {};
-      const httpApp = config.apps?.http;
-      const servers = httpApp?.servers ?? {};
+      const httpAppRaw: unknown = config.apps?.http;
+      const httpApp = isRecord(httpAppRaw) ? httpAppRaw : undefined;
+      const rawServers = httpApp?.servers;
+      // Object.keys on a string or array would list character / index "servers".
+      const servers: Record<string, unknown> = isRecord(rawServers) ? rawServers : {};
       const serverNames = Object.keys(servers);
 
       // This tool already holds the whole config, so it can feed describeServer
@@ -411,7 +510,11 @@ export function registerOperationalTools(server: McpServer) {
 
       const lines: string[] = ["Caddy is running", ""];
 
-      if (serverNames.length === 0) {
+      if (rawServers !== undefined && rawServers !== null && !isRecord(rawServers)) {
+        lines.push(
+          `apps/http/servers is not an object (got ${Array.isArray(rawServers) ? "array" : typeof rawServers})`,
+        );
+      } else if (serverNames.length === 0) {
         lines.push("No HTTP servers configured");
       } else {
         for (const name of serverNames) {
@@ -419,8 +522,8 @@ export function registerOperationalTools(server: McpServer) {
         }
       }
 
-      const email = findAcmeEmail(config.apps?.tls?.automation?.policies);
-      if (email) lines.push(`\nACME email: ${email}`);
+      const emailLine = acmeEmailLine(config.apps?.tls?.automation?.policies);
+      if (emailLine) lines.push(`\n${emailLine}`);
 
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
     },
@@ -433,7 +536,7 @@ export function registerOperationalTools(server: McpServer) {
     {},
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async () => {
-      const res = await api.configGet<Record<string, CaddyServerSummary>>("apps/http/servers");
+      const res = await api.configGet<unknown>("apps/http/servers");
       // A config-less Caddy has no `apps` key at all, so this read fails the path
       // walk rather than returning an empty object: 2.11.4 answers HTTP 400
       // {"error":"invalid traversal path at: config/apps/http"}. Surfacing that raw
@@ -449,7 +552,13 @@ export function registerOperationalTools(server: McpServer) {
       }
       if (!res.ok) return formatResult(res);
 
-      const servers = res.data ?? {};
+      const rawServers = res.data;
+      if (rawServers !== undefined && rawServers !== null && !isRecord(rawServers)) {
+        // Object.keys on a string or array would list character / index "servers".
+        const got = Array.isArray(rawServers) ? "array" : typeof rawServers;
+        return { content: [{ type: "text" as const, text: `apps/http/servers is not an object (got ${got})` }] };
+      }
+      const servers: Record<string, unknown> = isRecord(rawServers) ? rawServers : {};
       const names = Object.keys(servers);
       if (names.length === 0) {
         return { content: [{ type: "text" as const, text: "No HTTP servers configured" }] };
@@ -490,7 +599,10 @@ export function registerOperationalTools(server: McpServer) {
     {
       ca: z
         .string()
-        .regex(/^[\w-]{1,128}$/)
+        // Same rule as server names and @ids: a CA id is a key under
+        // apps/pki/certificate_authorities, so a dotted id is legitimate, while an
+        // all-dot one would be a traversal segment in /pki/ca/<id>.
+        .regex(NAME_PATTERN)
         .optional()
         .default("local")
         .describe("CA ID (default: 'local')"),
@@ -534,12 +646,15 @@ export function registerOperationalTools(server: McpServer) {
       const raw = metricsBodyText(res.data);
       // An empty body and a filter that matched nothing used to both answer a
       // bare "OK", which reads as success with nothing to say. Name which one.
-      if (raw.trim() === "") {
+      // "Empty" ignores `# EOF` lines: an OpenMetrics body that carries only the
+      // terminator has no metrics in it, and a filter that matched nothing keeps
+      // exactly that terminator, which used to come back as a bare "# EOF".
+      if (isEmptyExposition(raw)) {
         return { content: [{ type: "text" as const, text: "Caddy returned an empty metrics body" }] };
       }
       const limit = max_lines ?? METRICS_DEFAULT_MAX_LINES;
       const text = applyMetricsControls(raw, filter, limit);
-      if (text.trim() === "") {
+      if (isEmptyExposition(text)) {
         return { content: [{ type: "text" as const, text: `No metrics matched filter ${JSON.stringify(filter)}` }] };
       }
       return { content: [{ type: "text" as const, text }] };

@@ -1,9 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ApiResponse } from "../api.js";
 import * as api from "../api.js";
-import { formatResult } from "../format.js";
+import { errorMessage, formatResult } from "../format.js";
 import { getSnapshot, isSnapshotableConfig, listSnapshots, saveSnapshot } from "../snapshots.js";
+import { NAME_PATTERN } from "./routes.js";
 
 // Whether a path addresses the config ROOT is decided by api.isRootConfigPath,
 // which runs the SAME normalization the request functions do. It used to be a
@@ -44,78 +46,151 @@ function adminDisabledIn(config: unknown): boolean {
 /**
  * What a whole-config change says about the snapshot it did or did not take.
  * Shared by the root branches of caddy_config_delete and caddy_config_set so
- * the two report the same three outcomes in the same words.
+ * the two report the same outcomes in the same words.
  *
- * Keep the two "nothing was captured" reasons apart, the way caddy_revert does.
- * A 200 carrying a body that is not a JSON object (Caddy answers a config-less
- * instance with a literal `null`) is not a read FAILURE, and calling it one
- * would send the operator after a connectivity problem that does not exist.
+ * Only two outcomes reach here: every whole-config change now refuses to run
+ * when its pre-read fails (priorReadRefusal), so "nothing was captured" can
+ * only mean the read SUCCEEDED with a body that is not a JSON object -- Caddy
+ * answers a config-less instance with a literal `null` -- and the wording must
+ * not blame a read failure that did not happen.
  */
-function priorConfigNote(kept: boolean, current: ApiResponse, trigger: string): string {
+function priorConfigNote(kept: boolean, trigger: string): string {
   if (kept) {
     return ` The prior config was saved as snapshot [0] (trigger=${trigger}): caddy_revert { action: "apply", index: 0, confirm: true } restores it.`;
   }
-  return current.ok
-    ? " Warning: the prior config was empty or not a JSON object, so no snapshot was captured -- there was nothing to restore."
-    : " Warning: the prior config could not be read, so no snapshot was captured and this change cannot be reverted.";
+  return " Warning: the prior config was empty or not a JSON object, so no snapshot was captured -- there was nothing to restore.";
+}
+
+/**
+ * The refusal for a whole-config change whose pre-read failed. Every such
+ * change (caddy_load, and the root branches of caddy_config_set /
+ * caddy_config_delete / caddy_config_by_id) reads the
+ * current config first so it can snapshot it, and every one of their confirm
+ * texts promises that snapshot. Going ahead without it would replace a config
+ * that is then recorded nowhere, which is the one outcome the snapshot ring
+ * exists to prevent -- so nothing is sent, and the read's own error is passed
+ * through. A read can fail transiently (Caddy restarts its admin listener on
+ * every config change), so a retry is the usual way out.
+ */
+function priorReadRefusal(current: ApiResponse, change: string) {
+  return {
+    isError: true as const,
+    content: [
+      {
+        type: "text" as const,
+        text:
+          `Error: could not read the current config before ${change}, so it could not be snapshotted and the change ` +
+          `could not be reverted. Nothing was changed. Retry once the config can be read (caddy_config_get shows the ` +
+          `same error).\n${errorMessage(current)}`,
+      },
+    ],
+  };
+}
+
+/**
+ * Where the admin endpoint went in a sentence, the tail every address note
+ * shares. The address cases stay hedged for the reasons the delete branch
+ * gives -- $CADDY_ADMIN lives in Caddy's environment, and a listen of
+ * "{env.X}" can expand to empty and mean the default too.
+ */
+function adminUrlTail(): string {
+  return `CADDY_ADMIN_URL (${api.getBaseUrl()}) may no longer reach it.`;
 }
 
 /**
  * What a whole-config write did to Caddy's admin endpoint, as far as this
- * client can tell. Empty only when nothing can have moved -- NOT when this
- * client cannot tell: an unreadable prior config may have set an admin.listen
- * of its own, so that case says so (unreadablePriorAdminNote) rather than
- * falling silent the way a config known to set none does.
+ * client can tell. Empty only when nothing can have moved.
  *
  * Unlike a root delete, a root caddy_config_set holds BOTH sides: the replaced
- * config (when it was readable) and the value that replaced it. The endpoint
- * moves when the two resolve to different addresses, in either direction -- a
- * new config that ADDS an admin.listen moves it away from the address
- * CADDY_ADMIN_URL was pointed at just as surely as one that drops it. And a
- * value with `admin.disabled` leaves no endpoint at all: Caddy stops the old
- * listener and returns before binding a new one (admin.go:383-408 at v2.11.4).
- * `disabled` is a plain bool, so that case is stated flatly; the address cases
- * stay hedged for the reasons the delete branch gives -- $CADDY_ADMIN lives in
- * Caddy's environment, and a listen of "{env.X}" can expand to empty and mean
- * the default too.
+ * config and the value that replaced it. The endpoint moves when the two
+ * resolve to different addresses, in either direction -- a new config that ADDS
+ * an admin.listen moves it away from the address CADDY_ADMIN_URL was pointed at
+ * just as surely as one that drops it. And a value with `admin.disabled` leaves
+ * no endpoint at all: Caddy stops the old listener and returns before binding a
+ * new one (admin.go:383-408 at v2.11.4). `disabled` is a plain bool, so that
+ * case is stated flatly; the address cases stay hedged (adminUrlTail).
+ *
+ * `prior` is the replaced config as read. Every caller but one only gets here
+ * after a read that succeeded (priorReadRefusal), so a non-object `prior` is a
+ * config-less instance, known to set no admin.listen. The exception is a
+ * caddy_revert apply whose read failed, which goes through
+ * unreadPriorRevertAdminNote and adds the "could not be read" hedge.
  */
-function rootWriteAdminNote(current: ApiResponse, value: unknown): string {
+function rootWriteAdminNote(prior: unknown, value: unknown): string {
   if (adminDisabledIn(value)) {
     return " The new config sets admin.disabled, so Caddy no longer answers on ANY admin address: neither this server nor caddy_revert can reach it until Caddy is restarted with a config that does not disable the admin endpoint.";
   }
-  const adminUrl = process.env.CADDY_ADMIN_URL || "http://localhost:2019";
-  const before = current.ok ? adminListenOf(current.data) : undefined;
+  const before = adminListenOf(prior);
   const after = adminListenOf(value);
   if (before !== undefined && after !== before) {
     return (
       ` The replaced config set admin.listen to "${before}"` +
       (after !== undefined ? ` and the new one sets it to "${after}".` : " and the new one sets none.") +
       ` Unless those resolve to the same address, the admin endpoint has moved (to the new value, or back to the default: ` +
-      `localhost:2019 unless $CADDY_ADMIN is set in Caddy's environment) and CADDY_ADMIN_URL (${adminUrl}) may no longer reach it.`
+      `localhost:2019 unless $CADDY_ADMIN is set in Caddy's environment) and ${adminUrlTail()}`
     );
   }
   if (before === undefined && after !== undefined) {
-    return ` The new config sets admin.listen to "${after}". If that is not the address Caddy was already on, the admin endpoint has moved there and CADDY_ADMIN_URL (${adminUrl}) may no longer reach it.`;
+    return ` The new config sets admin.listen to "${after}". If that is not the address Caddy was already on, the admin endpoint has moved there and ${adminUrlTail()}`;
   }
-  if (!current.ok) return unreadablePriorAdminNote("replaced");
   return "";
 }
 
 /**
- * The admin note for a whole-config change whose prior config could not be
- * read. That config may have set an admin.listen of its own, in which case the
- * endpoint has moved back to the default -- or it may not have, and nothing
- * moved. This client cannot tell which, so the note names both rather than
- * picking one: silence would read as "nothing moved", which is only one of the
- * two possibilities.
+ * The admin note for a caddy_revert apply whose pre-read FAILED -- the one
+ * whole-config change that goes ahead without it (see the apply branch). The
+ * applied snapshot's own admin block is known, so a disabled or explicit
+ * admin.listen is reported as rootWriteAdminNote would. Otherwise the replaced
+ * config may have set an admin.listen of its own, in which case the endpoint
+ * has moved back to the default -- or it may not have, and nothing moved. This
+ * client cannot tell which, so the note names both rather than picking one:
+ * silence would read as "nothing moved", which is only one of the two
+ * possibilities.
  */
-function unreadablePriorAdminNote(verb: "replaced" | "unloaded"): string {
+function unreadPriorRevertAdminNote(value: unknown): string {
+  const known = rootWriteAdminNote(undefined, value);
+  if (known !== "") return known;
   return (
-    ` The ${verb} config could not be read, so this server cannot tell whether it set an admin.listen of its own. ` +
-    `If it did, and that was not Caddy's default admin address, the endpoint has moved back to the default (localhost:2019, ` +
-    `unless $CADDY_ADMIN is set in Caddy's environment) and CADDY_ADMIN_URL (${process.env.CADDY_ADMIN_URL || "http://localhost:2019"}) ` +
-    `may no longer reach it.`
+    " The replaced config could not be read, so this server cannot tell whether it set an admin.listen of its own. " +
+    "If it did, and that was not Caddy's default admin address, the endpoint has moved back to the default " +
+    `(localhost:2019, unless $CADDY_ADMIN is set in Caddy's environment) and ${adminUrlTail()}`
   );
+}
+
+/**
+ * The admin note for a Caddyfile load: the "before" half of rootWriteAdminNote.
+ * A Caddyfile is adapted inside Caddy, so this client never sees the
+ * admin.listen it produces -- judging the Caddyfile string as a config object
+ * would wrongly say the new config "sets none". What it CAN see is the replaced
+ * config: when that set an admin.listen, the endpoint moves unless the
+ * Caddyfile's global `admin` option names the same address, and the operator
+ * needs to hear that. A replaced config that set none leaves only the
+ * Caddyfile's own `admin` option to move it, which caddy_adapt shows.
+ */
+function caddyfileLoadAdminNote(prior: unknown): string {
+  const before = adminListenOf(prior);
+  if (before === undefined) return "";
+  return (
+    ` The replaced config set admin.listen to "${before}", and this server cannot see the admin address the Caddyfile ` +
+    `adapts to (caddy_adapt shows it). Unless its global 'admin' option names the same address, the admin endpoint has ` +
+    `moved (to that address, or back to the default: localhost:2019 unless $CADDY_ADMIN is set in Caddy's environment) ` +
+    `and ${adminUrlTail()}`
+  );
+}
+
+/**
+ * The admin note for a whole-config delete. The endpoint only MOVES when the
+ * unloaded block supplied a `listen` that differs from DefaultAdminListen --
+ * NOT on the mere presence of an 'admin' key (adminListenOf spells out why).
+ * Hedged because this client cannot resolve the two things that decide it:
+ * $CADDY_ADMIN lives in Caddy's environment, not ours, and Caddy runs `listen`
+ * through the Replacer before the empty test (admin.go:1392-1398), so "{env.X}"
+ * can expand to empty and mean the default too.
+ */
+function rootDeleteAdminNote(prior: unknown): string {
+  const listen = adminListenOf(prior);
+  if (listen === undefined) return "";
+  return ` The unloaded config set admin.listen to "${listen}". If that was not already Caddy's default admin address, the endpoint has moved back to the default (localhost:2019, unless $CADDY_ADMIN is set in Caddy's environment) and ${adminUrlTail()}`;
 }
 
 /**
@@ -127,12 +202,22 @@ function unreadablePriorAdminNote(verb: "replaced" | "unloaded"): string {
  * applying a config change after the client hangs up and a timed-out change is
  * never replayed, so that config is recorded nowhere else. A plain failure
  * changed nothing server-side, and a snapshot for it would only push the
- * operator's older rollback targets one slot deeper. Returns whether it kept one.
+ * operator's older rollback targets one slot deeper. Returns whether the prior
+ * config is held as snapshot [0].
+ *
+ * `dedupe` (caddy_load) skips the push when the prior config deep-equals the
+ * newest snapshot's: re-loading the same config pushes the same config each
+ * time, and ten such loads would otherwise flush every older rollback target
+ * out of the 10-deep ring. Snapshot [0] already holds exactly that config, so
+ * the result is still "kept".
  */
-function keepPriorConfig(res: ApiResponse, current: ApiResponse, trigger: string): boolean {
+function keepPriorConfig(res: ApiResponse, current: ApiResponse, trigger: string, dedupe = false): boolean {
   const kept = (res.ok || res.outcomeUnknown === true) && current.ok && isSnapshotableConfig(current.data);
-  if (kept) saveSnapshot(current.data, trigger);
-  return kept;
+  if (!kept) return false;
+  const newest = listSnapshots()[0];
+  if (dedupe && newest !== undefined && isDeepStrictEqual(newest.config, current.data)) return true;
+  saveSnapshot(current.data, trigger);
+  return true;
 }
 
 /** The opening of every "the change timed out, but the prior config was kept" error; `change` is "write", "load", ... */
@@ -140,15 +225,57 @@ function keptAnywayLead(change: string, trigger: string): string {
   return `The pre-${change} config was kept anyway, as snapshot [0] (trigger=${trigger})`;
 }
 
+/**
+ * The result for a whole-config change whose deadline fired (`outcomeUnknown`).
+ * One builder for every such change, so none of them drops a part the others
+ * carry -- caddy_load and caddy_revert used to omit the admin note that a root
+ * caddy_config_set gave:
+ *
+ * - the snapshot part, when the prior config was kept: what restores it
+ *   (`keptPart` replaces the default wording, for caddy_revert's index shift);
+ * - the admin part, whenever the admin note is non-empty, kept or not: its
+ *   admin.disabled and new-listen cases depend only on the new config, and an
+ *   operator whose change disabled or moved the endpoint needs to hear it most
+ *   when the next re-read fails;
+ * - the tail, when kept: a change that did not apply leaves that snapshot as
+ *   simply the config read just before it.
+ *
+ * With neither a snapshot nor a note there is nothing to add, and the timeout
+ * is passed through as the api layer worded it.
+ */
+function timedOutChange(
+  res: ApiResponse,
+  o: { change: string; trigger: string; kept: boolean; adminNote: string; undid: string; keptPart?: string },
+) {
+  const snapshotPart = o.kept
+    ? (o.keptPart ??
+      `${keptAnywayLead(o.change, o.trigger)}: if this ${o.change} did apply, caddy_revert { action: "apply", index: 0, ` +
+        `confirm: true } restores what it ${o.undid}, as long as this server can still reach Caddy's admin endpoint.`)
+    : "";
+  const adminPart = o.adminNote ? `If the ${o.change} applied:${o.adminNote}` : "";
+  if (!snapshotPart && !adminPart) return formatResult(res);
+  const tail = o.kept ? "If it did not apply, that snapshot is simply the config read just before it was sent." : "";
+  return formatResult({
+    ...res,
+    error: `${res.error}\n${[snapshotPart, adminPart, tail].filter(Boolean).join(" ")}`,
+  });
+}
+
 /** Which Caddy verb each write mode sends: PATCH, POST or PUT. */
 type WriteMode = "overwrite" | "append" | "insert";
 
+/**
+ * Send a write in `mode`. PATCH is the default for anything that is not
+ * 'append' or 'insert' -- the same default zod gives the schema and
+ * caddy_config_by_id's own verb pick -- so a mode that reaches here undefined
+ * (a handler called without zod) is the idempotent overwrite, never a POST.
+ */
 function writeAt(mode: WriteMode, path: string, value: unknown): Promise<ApiResponse> {
-  return mode === "overwrite"
-    ? api.configPatch(path, value)
+  return mode === "append"
+    ? api.configPost(path, value)
     : mode === "insert"
       ? api.configPut(path, value)
-      : api.configPost(path, value);
+      : api.configPatch(path, value);
 }
 
 /**
@@ -204,33 +331,20 @@ function rootWriteRefusal(target: string, narrower: string) {
  */
 async function rootConfigWrite(mode: WriteMode, value: unknown, trigger: string) {
   const current = await api.configGet();
+  if (!current.ok) return priorReadRefusal(current, "replacing it");
   const res = await writeAt(mode, "", value);
   const kept = keepPriorConfig(res, current, trigger);
   // Computed once, from the same evidence, for both the success message and
   // the timed-out one below -- so the two can never make different claims
   // about where the admin endpoint went.
-  const adminNote = rootWriteAdminNote(current, value);
+  const adminNote = rootWriteAdminNote(current.data, value);
   if (!res.ok) {
-    // A deadline that fired carries the admin note whether or not a snapshot
-    // was kept: the note's admin.disabled and new-listen cases depend only on
-    // `value`, and an operator whose write disabled or moved the endpoint needs
-    // to hear it most when the next re-read fails.
-    if (res.outcomeUnknown && (kept || adminNote)) {
-      const snapshotPart = kept
-        ? `${keptAnywayLead("write", trigger)}: if this write did apply, ` +
-          `caddy_revert { action: "apply", index: 0, confirm: true } restores what it replaced, as long as this server can ` +
-          `still reach Caddy's admin endpoint.`
-        : "";
-      const adminPart = adminNote ? `If the write applied:${adminNote}` : "";
-      const tail = kept ? "If it did not apply, that snapshot is simply the config read just before it was sent." : "";
-      return formatResult({
-        ...res,
-        error: `${res.error}\n${[snapshotPart, adminPart, tail].filter(Boolean).join(" ")}`,
-      });
+    if (res.outcomeUnknown) {
+      return timedOutChange(res, { change: "write", trigger, kept, adminNote, undid: "replaced" });
     }
     return formatResult(res);
   }
-  const note = priorConfigNote(kept, current, trigger);
+  const note = priorConfigNote(kept, trigger);
   return {
     content: [
       {
@@ -288,46 +402,22 @@ function rootDeleteRefusal(target: string) {
  */
 async function rootConfigDelete(trigger: string) {
   const current = await api.configGet();
+  if (!current.ok) return priorReadRefusal(current, "unloading it");
   const res = await api.configDelete("");
   // Same exception as caddy_load: a deadline that fired (`res.outcomeUnknown`)
   // is not "nothing happened" -- Caddy goes on applying a config change it has
   // read after the client hangs up, and a timed-out change is never replayed,
   // so the config this delete may have unloaded is recorded nowhere else.
   const kept = keepPriorConfig(res, current, trigger);
+  // One note for the success and the timeout alike (rootDeleteAdminNote).
+  const adminNote = rootDeleteAdminNote(current.data);
   if (!res.ok) {
-    if (res.outcomeUnknown && kept) {
-      return formatResult({
-        ...res,
-        error:
-          `${res.error}\n${keptAnywayLead("delete", trigger)}: if this delete ` +
-          `did apply, caddy_revert { action: "apply", index: 0, confirm: true } restores what it unloaded -- as long as this ` +
-          `server can still reach Caddy's admin endpoint, which moves back to Caddy's default address when the deleted ` +
-          `config set an admin.listen of its own. If the delete did not apply, that snapshot is simply the config read ` +
-          `just before it was sent.`,
-      });
+    if (res.outcomeUnknown) {
+      return timedOutChange(res, { change: "delete", trigger, kept, adminNote, undid: "unloaded" });
     }
     return formatResult(res);
   }
-  // Say what was saved, or why nothing was (priorConfigNote keeps the two
-  // "nothing" reasons apart).
-  const note = priorConfigNote(kept, current, trigger);
-  // The admin endpoint only MOVES when the unloaded block supplied a `listen`
-  // that differs from DefaultAdminListen -- NOT on the mere presence of an
-  // 'admin' key (adminListenOf spells out why). `kept` is what makes
-  // current.data readable as a config object. The message stays hedged because
-  // this client cannot resolve the two things that decide it: $CADDY_ADMIN
-  // lives in Caddy's environment, not ours, and Caddy runs `listen` through the
-  // Replacer before the empty test (admin.go:1392-1398), so "{env.X}" can
-  // expand to empty and mean the default too. An unreadable prior config gets
-  // its own hedged note rather than none: it may have set an admin.listen, and
-  // silence would read as "nothing moved".
-  const listen = kept ? adminListenOf(current.data) : undefined;
-  const adminNote =
-    listen !== undefined
-      ? ` The unloaded config set admin.listen to "${listen}". If that was not already Caddy's default admin address, the endpoint has moved back to the default (localhost:2019, unless $CADDY_ADMIN is set in Caddy's environment) and CADDY_ADMIN_URL (${process.env.CADDY_ADMIN_URL || "http://localhost:2019"}) may no longer reach it.`
-      : current.ok
-        ? ""
-        : unreadablePriorAdminNote("unloaded");
+  const note = priorConfigNote(kept, trigger);
   return {
     content: [
       {
@@ -494,8 +584,29 @@ export function registerConfigTools(server: McpServer) {
         .default(false)
         .describe("Must be true to replace the running configuration (safety)"),
     },
+    // idempotentHint is TRUE because loading the same config twice leaves Caddy
+    // in the same state, and the snapshot ring is kept that way too: a repeat
+    // whose prior config deep-equals snapshot [0] pushes nothing
+    // (keepPriorConfig's `dedupe`), so ten identical loads cannot flush the
+    // rollback targets out of the 10-deep ring.
     { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     async ({ config, format, confirm }) => {
+      // A Caddyfile is text. An object with format 'caddyfile' would go out as
+      // "[object Object]" under text/caddyfile -- or, serialized, as JSON Caddy
+      // then tries to parse as a Caddyfile -- and fail inside Caddy with an
+      // adapter error that never names the real mistake. Checked before the
+      // confirm gate: it is an input error whatever confirm says.
+      if (format === "caddyfile" && typeof config !== "string") {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: "Error: format 'caddyfile' takes the Caddyfile text as a string, but `config` is a JSON object. Pass format 'json' to load a JSON config, or the Caddyfile text as a string. Nothing was changed.",
+            },
+          ],
+        };
+      }
       // Every other destructive tool here gates on confirm; this one replaces
       // ALL configuration, so it gets the same gate rather than the weakest one.
       if (!confirm) {
@@ -534,34 +645,36 @@ export function registerConfigTools(server: McpServer) {
       // the cost is the one this deferral otherwise avoids: a ring slot, holding
       // the config read just before the load was sent.
       const current = await api.configGet();
+      if (!current.ok) return priorReadRefusal(current, "loading the new one");
       const res = await api.loadConfig(config, contentType);
-      const kept = keepPriorConfig(res, current, "caddy_load");
-      if (res.outcomeUnknown && kept) {
-        return formatResult({
-          ...res,
-          error:
-            `${res.error}\n${keptAnywayLead("load", "caddy_load")}: if this ` +
-            `load did apply, caddy_revert { action: "apply", index: 0, confirm: true } restores what it ` +
-            `replaced. If it did not, that snapshot is simply the config read just before the load was sent.`,
-        });
+      const kept = keepPriorConfig(res, current, "caddy_load", true);
+      // A load is the same whole-config replace as a root caddy_config_set, so
+      // it says where the admin endpoint went in the same words. A JSON config
+      // passed as a string is parsed first, so it is judged by its admin block
+      // rather than as a non-object that "sets none"; one that does not parse
+      // gets no note (Caddy will reject it anyway). A Caddyfile is adapted inside
+      // Caddy, so only the "before" half can be said (caddyfileLoadAdminNote).
+      let adminNote = "";
+      if (contentType === "application/json") {
+        let loaded: unknown = config;
+        if (typeof config === "string") {
+          try {
+            loaded = JSON.parse(config);
+          } catch {
+            loaded = undefined;
+          }
+        }
+        if (loaded !== undefined) adminNote = rootWriteAdminNote(current.data, loaded);
+      } else {
+        adminNote = caddyfileLoadAdminNote(current.data);
+      }
+      if (!res.ok) {
+        if (res.outcomeUnknown) {
+          return timedOutChange(res, { change: "load", trigger: "caddy_load", kept, adminNote, undid: "replaced" });
+        }
+        return formatResult(res);
       }
       const result = formatResult(res);
-      // A load is the same whole-config replace as a root caddy_config_set, so
-      // it says where the admin endpoint went in the same words. JSON only: a
-      // Caddyfile is adapted inside Caddy, so this client never sees the
-      // admin.listen it produced, and judging the Caddyfile string as a config
-      // object would wrongly report that the new config "sets none". A JSON
-      // config passed as a string is parsed first for the same reason.
-      let loaded: unknown = config;
-      if (typeof config === "string") {
-        try {
-          loaded = JSON.parse(config);
-        } catch {
-          loaded = undefined;
-        }
-      }
-      const adminNote =
-        res.ok && contentType === "application/json" && loaded !== undefined ? rootWriteAdminNote(current, loaded) : "";
       if (adminNote) result.content[0].text += `\n\n${adminNote.trim()}`;
       return result;
     },
@@ -573,7 +686,11 @@ export function registerConfigTools(server: McpServer) {
       "or caddy_config_set at the config root (any path that addresses the whole config), and before a caddy_config_by_id set or delete whose @id resolves to the root with no subpath (or a lone '...'); no other delete or set is snapshotted. Last 10. " +
       "By default they live in memory only and are LOST when this server restarts -- set CADDY_MCP_SNAPSHOT_DIR " +
       "to a writable directory to persist them across restarts (they contain full Caddy configs, so pick the location deliberately). " +
-      "Actions: 'list' shows snapshots with timestamps, 'save' manually captures the current config, 'apply' restores a snapshot (requires confirm=true).",
+      "Actions: 'list' shows snapshots with timestamps, 'save' manually captures the current config, 'apply' restores a snapshot (requires confirm=true). " +
+      "A successful 'apply' snapshots the config it replaced too (trigger=caddy_revert), as the new [0]: every older snapshot moves down one index, " +
+      "so the reply names the reverted-to snapshot's new index, 'apply' with index 0 straight afterwards UNDOES the revert, and any other index should be re-read with 'list' first. " +
+      "Every automatic snapshot reads the current config first; when that read fails, the change is refused rather than run unsnapshotted -- " +
+      "except 'apply' itself, which still reverts (the read can fail while Caddy restarts its admin listener, exactly when a rollback is needed) and says the config it replaced went unrecorded.",
     {
       action: z.enum(["list", "save", "apply"]).describe("Action to perform"),
       index: z
@@ -645,6 +762,13 @@ export function registerConfigTools(server: McpServer) {
       // pre-revert snapshot would sit at index 0 -- a retried `apply 0` would
       // then target the failed-revert's pre-state instead of the original
       // snapshot the user meant to apply, silently shifting the target by one.
+      //
+      // Unlike every other whole-config change, a FAILED pre-read does not stop
+      // a revert (priorReadRefusal is deliberately not used here). The read can
+      // fail while Caddy restarts its admin listener, and a revert is the
+      // recovery action an operator reaches for in exactly that kind of moment;
+      // refusing it would block the rollback when it is needed most. The cost is
+      // that the replaced config goes unrecorded, and the reply says so.
       const current = await api.configGet();
       const res = await api.loadConfig(snap.config, "application/json");
       // On a success this is the roll-forward snapshot. On a failure it is kept
@@ -652,25 +776,35 @@ export function registerConfigTools(server: McpServer) {
       // revert may have applied (see the same exception in caddy_load), and the
       // config it replaced is recorded nowhere else.
       const kept = keepPriorConfig(res, current, "caddy_revert");
+      // Keeping it moves every older snapshot down one index, the target
+      // included -- so both the success and the timeout name the target's NEW
+      // index rather than let a later `apply` quietly load something else.
+      // Located by identity, not computed as index + 1: the ring is capped, so
+      // the target can have fallen off the end.
+      const now = listSnapshots().indexOf(snap);
+      // A revert is a whole-config load, so it reports where the admin endpoint
+      // went exactly as caddy_load and a root caddy_config_set do: a snapshot
+      // taken under a different admin.listen moves the endpoint back to it.
+      const adminNote = current.ok
+        ? rootWriteAdminNote(current.data, snap.config)
+        : unreadPriorRevertAdminNote(snap.config);
       if (!res.ok) {
-        // Keeping it causes exactly the shift the deferral above avoids, so SAY
-        // so, with the target's new index, rather than let a retried `apply`
-        // quietly load something else.
-        if (res.outcomeUnknown && kept) {
-          // Located by identity, not computed as index + 1: the ring is capped,
-          // so the target can have fallen off the end.
-          const now = listSnapshots().indexOf(snap);
+        if (res.outcomeUnknown) {
           const target =
             now === -1
               ? `the snapshot you asked to apply ([${index}]) has dropped out of the ring`
               : `the snapshot you asked to apply is now [${now}]`;
-          return formatResult({
-            ...res,
-            error:
-              `${res.error}\n${keptAnywayLead("revert", "caddy_revert")}, so ` +
-              `this revert can still be rolled back if it did apply. That moved every older snapshot down one ` +
-              `index: ${target}, so re-running apply with index ${index} would load a different snapshot. List ` +
-              `the snapshots before retrying.`,
+          const keptPart =
+            `${keptAnywayLead("revert", "caddy_revert")}, so this revert can still be rolled back if it did apply. ` +
+            `That moved every older snapshot down one index: ${target}, so re-running apply with index ${index} would ` +
+            `load a different snapshot. List the snapshots before retrying.`;
+          return timedOutChange(res, {
+            change: "revert",
+            trigger: "caddy_revert",
+            kept,
+            adminNote,
+            undid: "replaced",
+            keptPart,
           });
         }
         return formatResult(res);
@@ -682,25 +816,24 @@ export function registerConfigTools(server: McpServer) {
       // hide that at exactly the moment it matters.
       //
       // TWO distinct reasons reach here, and `current.ok` separates them, so the
-      // message must not collapse them into one. A read that returned HTTP 200 with
-      // a body that simply is not a JSON object (Caddy answers a config-less
+      // message must not collapse them into one. A read that returned HTTP 200
+      // with a body that simply is not a JSON object (Caddy answers a config-less
       // instance with a literal `null`) is not a read FAILURE, and saying so would
-      // send the operator after a connectivity or admin-listener problem that does
-      // not exist. The save path above already draws exactly this distinction.
-      // Naming a cause the signal does not support is what got 1.2.5 deprecated.
+      // send the operator after a connectivity or admin-listener problem that
+      // does not exist.
       const skipped = current.ok
         ? "the pre-revert config was empty or not a JSON object"
         : "the pre-revert config could not be read";
+      //
       // "cannot be rolled back to what it replaced", not "cannot be undone": other
       // snapshots may still sit in the ring, so the operator is not out of options
       // -- what is gone is specifically the state this revert overwrote.
       const note = kept
-        ? ""
+        ? ` The config it replaced is now snapshot [0] (trigger=caddy_revert): caddy_revert { action: "apply", index: 0, confirm: true } undoes this revert. ` +
+          (now === -1
+            ? `Every older snapshot moved down one index, and the one just applied has dropped out of the ring.`
+            : `Every older snapshot moved down one index: the one just applied is now [${now}].`)
         : ` Warning: ${skipped}, so no roll-forward snapshot was captured -- this revert cannot be rolled back to the config it replaced.`;
-      // A revert is a whole-config load, so it reports where the admin endpoint
-      // went exactly as caddy_load and a root caddy_config_set do: a snapshot
-      // taken under a different admin.listen moves the endpoint back to it.
-      const adminNote = rootWriteAdminNote(current, snap.config);
       return {
         content: [
           {
@@ -715,12 +848,16 @@ export function registerConfigTools(server: McpServer) {
   server.tool(
     "caddy_config_by_id",
     "Access config by @id tag. Any config object with an '@id' field can be read, updated, or deleted by its ID instead of needing its full path. This is the recommended way to manage individual routes and config objects. The 'delete' action requires confirm=true. " +
-      "Every 'set' and 'delete' first asks Caddy where `id` resolves, and refuses an id that does not resolve inside the config tree (including an unknown one). If Caddy resolves `id` to the config ROOT -- normally because it is the config's own top-level '@id', string or number -- it names the ENTIRE config: 'set' and 'delete' with no subpath (or a lone '...') then act on the whole configuration exactly as caddy_config_set and caddy_config_delete do at the config root -- 'set' replaces it and 'delete' unloads it, the 'admin' block included, so Caddy's admin endpoint can move and CADDY_ADMIN_URL stop reaching it. Both then require confirm=true, snapshot the prior config first so caddy_revert can restore it, and report where the admin endpoint went. A subpath inside it (e.g. 'apps/http') is an ordinary write.",
+      "Every 'set' and 'delete' first asks Caddy where `id` resolves, and refuses an id that does not resolve inside the config tree (including an unknown one). If Caddy resolves `id` to the config ROOT -- normally because it is the config's own top-level '@id', string or number -- it names the ENTIRE config: 'set' and 'delete' with no subpath (or a lone '...') then act on the whole configuration exactly as caddy_config_set and caddy_config_delete do at the config root -- 'set' replaces it and 'delete' unloads it, the 'admin' block included, so Caddy's admin endpoint can move and CADDY_ADMIN_URL stop reaching it. Both then require confirm=true, snapshot the prior config first so caddy_revert can restore it, and report where the admin endpoint went. A subpath inside it (e.g. 'apps/http') is an ordinary write. " +
+      "'set' and 'delete' need Caddy 2.8.0 or later: where `id` resolves is read from the ETag header of that answer, which earlier Caddy versions send as a trailer or not at all, and which a proxy in front of Caddy can strip -- without it both are refused and nothing is changed. 'get' works on any version.",
     {
       id: z
         .string()
-        .regex(/^[\w-]{1,128}$/)
-        .describe("The @id value of the config object"),
+        // The same name rule caddy_add_route applies to the @id it writes
+        // (routes.ts): dots allowed, so an @id like "api.v2" is reachable here
+        // too, but never an all-dot name, which is a traversal segment.
+        .regex(NAME_PATTERN)
+        .describe("The @id value of the config object (letters, digits, '_', '-', '.'; not all dots)"),
       action: z.enum(["get", "set", "delete"]).optional().default("get").describe("Action to perform"),
       value: z.any().optional().describe("New value (required for 'set' action)"),
       subpath: z.string().optional().default("").describe("Optional sub-path within the identified object"),
@@ -777,6 +914,28 @@ export function registerConfigTools(server: McpServer) {
       //
       // Race: a config change between this read and the write could move the
       // id; that needs a concurrent change that re-points exactly this id.
+      //
+      // An UNCONFIRMED delete is refused whatever the probe says, so the probe
+      // only picks the wording there: the whole-config refusal when the id
+      // resolves to the root, and the ordinary one otherwise -- including when
+      // the probe fails, which must not turn "re-run with confirm" into "could
+      // not check where...". Nothing is sent either way.
+      if (action === "delete" && !confirm) {
+        const peek = await api.configByIdGet(id, "@id");
+        if (peek.ok && api.idObjectPath(peek.etag) === "/config" && isAtIdentifiedObject(subpath)) {
+          return rootDeleteRefusal(`Caddy resolves @id "${id}" to the config root.`);
+        }
+        const target = subpath ? `@id="${id}" subpath "${subpath}"` : `@id="${id}"`;
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text" as const,
+              text: `Refusing to delete ${target} without confirm=true. Re-run with confirm:true to proceed.`,
+            },
+          ],
+        };
+      }
       const probe = await api.configByIdGet(id, "@id");
       if (!probe.ok) {
         return formatResult({
@@ -807,25 +966,14 @@ export function registerConfigTools(server: McpServer) {
             ? rootConfigWrite(mode, value, "caddy_config_by_id")
             : rootWriteRefusal(target, "pass a subpath inside it instead (e.g. subpath 'apps/http')");
         }
-        return confirm ? rootConfigDelete("caddy_config_by_id") : rootDeleteRefusal(target);
+        return rootConfigDelete("caddy_config_by_id");
       }
       if (action === "set") {
         const method = mode === "append" ? "POST" : mode === "insert" ? "PUT" : "PATCH";
         return formatResult(await api.configByIdSet(id, value, method, subpath));
       }
       if (action === "delete") {
-        if (!confirm) {
-          const target = subpath ? `@id="${id}" subpath "${subpath}"` : `@id="${id}"`;
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text: `Refusing to delete ${target} without confirm=true. Re-run with confirm:true to proceed.`,
-              },
-            ],
-          };
-        }
+        // Unconfirmed deletes were refused before the probe, above.
         return formatResult(await api.configByIdDelete(id, subpath));
       }
       // Not live error handling: the three branches above cover every member of

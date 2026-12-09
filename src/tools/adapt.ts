@@ -1,24 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as api from "../api.js";
-import { formatResult } from "../format.js";
-
-interface AdaptWarning {
-  directive?: unknown;
-  message?: unknown;
-}
+import { formatResult, formatWarning } from "../format.js";
 
 interface AdaptResponse {
   result?: unknown;
   warnings?: unknown;
-}
-
-function formatWarning(w: unknown): string {
-  if (!w || typeof w !== "object") return `  - unknown: ${JSON.stringify(w)}`;
-  const obj = w as AdaptWarning;
-  const directive = typeof obj.directive === "string" ? obj.directive : "unknown";
-  const message = typeof obj.message === "string" ? obj.message : JSON.stringify(w);
-  return `  - ${directive}: ${message}`;
 }
 
 export function registerAdaptTools(server: McpServer) {
@@ -40,6 +27,12 @@ export function registerAdaptTools(server: McpServer) {
           "Config format adapter. Must match an adapter Caddy was built with. Built-in: 'caddyfile' (default). Common external adapters: 'nginx' (caddy-nginx-adapter), 'yaml' (caddy-yaml).",
         ),
     },
+    // readOnly/idempotent stay TRUE on purpose, despite the 'order' side effect
+    // the description admits on Caddy <= 2.11.4. That mutation is a Caddy bug
+    // (fixed in v2.11.6), touches no config, and only bites a Caddyfile that
+    // itself carries an 'order' line; marking the whole tool as writing would
+    // have hosts gate every preview -- the tool's entire purpose -- on a
+    // corner case the description already spells out for the caller.
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async ({ config, adapter }) => {
       const res = await api.adapt<AdaptResponse>(config, adapter);
@@ -49,6 +42,9 @@ export function registerAdaptTools(server: McpServer) {
       const result = data.result;
       const content: { type: "text"; text: string }[] = [];
       if (warnings.length > 0) {
+        // The same rendering caddy_load gives its adapter warnings (format.ts):
+        // `file:line (directive): message`, each part only when Caddy sent it,
+        // and anything off that shape as its JSON.
         const warnLines = warnings.map(formatWarning);
         content.push({ type: "text" as const, text: `Warnings:\n${warnLines.join("\n")}` });
       }

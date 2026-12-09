@@ -16,7 +16,7 @@
 // by hand and uploads its asset + `.sha256` sidecar to that release; this
 // manifest BUMP runs last, because step 1 below downloads those sidecars.
 //
-//   node scripts/update-manifests.mjs --version 0.60.6 \
+//   node scripts/update-manifests.mjs --version 2.6.5 \
 //     [--scoop-dir ~/yaw/scoop-yaw] [--homebrew-dir ~/yaw/homebrew-yaw] [--push]
 //
 // Hashes are pulled with `gh release download v<version> -p '*.sha256'` (needs
@@ -147,7 +147,7 @@ export function requireManifestRepo(dir) {
 // state, and pushing an up-to-date branch is a no-op.
 export function updateManifestRepo(dir, rel, content, { push = false, msg, stdio = "inherit" } = {}) {
   requireManifestRepo(dir);
-  const env = { ...process.env, GIT_SSH_COMMAND: "ssh -i ~/.ssh/gh_woods -o IdentitiesOnly=yes" };
+  const env = { ...process.env, GIT_SSH_COMMAND: "ssh -i ~/.ssh/gh_woods -o IdentitiesOnly=yes -o BatchMode=yes" };
   const git = (...a) => execFileSync("git", ["-C", dir, ...a], { stdio, env });
   const path = join(dir, rel);
   if (push) {

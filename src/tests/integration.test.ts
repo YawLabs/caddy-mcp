@@ -122,6 +122,11 @@ describe.skipIf(!RUN)("integration: live Caddy admin API", () => {
   }
 
   beforeEach(async () => {
+    // An empty ring per test, not just per file: the ring caps at 10, so once
+    // earlier tests have filled it a `ringBefore + 1` assertion fails however
+    // correct the handler is. Every snapshot test reads its own ringBefore and
+    // index 0 within the test; none relies on a snapshot from an earlier one.
+    clearSnapshots();
     // Reset to empty config for a clean slate per test.
     const res = await loadAndSettle({}, "application/json");
     if (!res.ok) throw new Error(`Reset failed: ${res.error}`);
@@ -731,6 +736,27 @@ describe.skipIf(!RUN)("integration: live Caddy admin API", () => {
       expect(routes.data).toHaveLength(1);
     });
 
+    // `routes: []` is no longer load-bearing: a server written without a routes
+    // key (valid JSON config, "no routes configured") must accept its first
+    // route. A bare POST to .../routes creates the key as an object, which Caddy
+    // rejects as "cannot unmarshal object into ... RouteList"; appendRoute falls
+    // back to a PUT of [route].
+    it("adds the first route to a server that has no routes key", async () => {
+      const loaded = await loadAndSettle({
+        apps: { http: { servers: { bare: { listen: [":18879"], automatic_https: { disable_redirects: true } } } } },
+      });
+      assertOk(loaded, "loadConfig routeless server");
+
+      const handler = getHandler(registerRouteTools, "caddy_reverse_proxy");
+      const added = await handler({ from: "/api", to: ["localhost:3000"], server: "bare" });
+      expect(added.isError, added.content?.[0]?.text).toBeFalsy();
+
+      const routes = await api.configGet<unknown[]>("apps/http/servers/bare/routes");
+      assertOk(routes, "configGet routes on the formerly routeless server");
+      expect(Array.isArray(routes.data)).toBe(true);
+      expect(routes.data).toHaveLength(1);
+    });
+
     // The state serverNotFoundError said caddy_config_set could not handle: "On
     // an instance with no config at all, use caddy_load instead". False on
     // 2.11.4 -- and the same recipe with mode "append" fails here with 500
@@ -959,7 +985,7 @@ describe.skipIf(!RUN)("integration: live Caddy admin API", () => {
       const handler = getHandler(registerRouteTools, "caddy_list_routes");
       const bare = await handler({ server: "srv0" });
       expect(bare.isError).toBeFalsy();
-      expect(bare.content[0].text).toContain("Server srv0 (listen: default)");
+      expect(bare.content[0].text).toContain("Server srv0 (listen: none)");
       expect(bare.content[0].text).toContain("no routes configured");
 
       // Present-but-empty listen/routes take the same path: an empty listen
@@ -969,7 +995,7 @@ describe.skipIf(!RUN)("integration: live Caddy admin API", () => {
 
       const emptied = await handler({ server: "srv0" });
       expect(emptied.isError).toBeFalsy();
-      expect(emptied.content[0].text).toContain("Server srv0 (listen: default)");
+      expect(emptied.content[0].text).toContain("Server srv0 (listen: none)");
       expect(emptied.content[0].text).toContain("no routes configured");
     });
 

@@ -3,10 +3,9 @@
 // falling back to `tsc --noEmit`.
 //
 // Both read the SAME tsconfig.json and cover the same files, so this is a
-// speed choice, not a coverage one. Measured on windows-arm64 over this repo:
-//
-//     tsc --noEmit    8449 ms
-//     oam check .      832 ms   (warm daemon; ~1150 ms one-shot)
+// speed choice, not a coverage one: `oam check .` is several times faster than
+// `tsc --noEmit` over this repo. The measured numbers live in CLAUDE.md's
+// Runtime section, the one place they are kept current.
 //
 // `oam check` keeps a per-project daemon warm between runs -- `--no-daemon`
 // forces a one-shot check if that ever misbehaves.
