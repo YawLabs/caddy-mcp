@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -190,6 +191,69 @@ describe("release.sh MCP Registry calls", () => {
       { RELEASE_TEST_TOKEN: token },
     );
     expect(status).toBe(expected);
+  });
+
+  // A resume after the push: origin/main moving past the release commit made
+  // HEAD fail to contain it, and pulling moved HEAD off the tag, so the
+  // resume could not run at all. With v$VERSION on origin at HEAD, only
+  // origin/main containing HEAD is required, and step 4 pushes nothing.
+  it("a resume whose tag is already on origin at HEAD needs only origin/main to contain HEAD, and skips the push", () => {
+    const body = shellFunction(releaseSh, "assert_up_to_date_with_origin");
+    expect(body).toMatch(
+      /if release_tag_pushed_at_head; then\n {4}if ! git merge-base --is-ancestor HEAD origin\/main; then/,
+    );
+    expect(body.indexOf("release_tag_pushed_at_head")).toBeLessThan(
+      body.indexOf("git merge-base --is-ancestor origin/main HEAD"),
+    );
+    const tagCheck = shellFunction(releaseSh, "release_tag_pushed_at_head");
+    expect(tagCheck).toMatch(/git ls-remote --tags origin "refs\/tags\/v\$\{VERSION\}"/);
+    expect(tagCheck).toMatch(/\[ "\$\(git rev-parse "v\$\{VERSION\}\^\{commit\}"\)" = "\$\(git rev-parse HEAD\)" \]/);
+    // Pre-flight runs the check, before step 1.
+    const call = releaseSh.indexOf("\n  assert_up_to_date_with_origin\n");
+    expect(call).toBeGreaterThan(releaseSh.indexOf("assert_up_to_date_with_origin() {"));
+    expect(call).toBeLessThan(releaseSh.indexOf('step 1 "Test and lint"'));
+    // Step 4 re-reads both conditions and skips the push.
+    const step4 = releaseSh.indexOf('step 4 "Push to origin"');
+    const skip = releaseSh
+      .slice(step4)
+      .search(
+        /if release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin\/main; then\n {4}info "[^"]*nothing to push"/,
+      );
+    expect(skip).toBeGreaterThan(0);
+    expect(step4 + skip).toBeLessThan(releaseSh.indexOf("git push origin main --follow-tags", step4));
+  });
+
+  // The same check, run in bash against a scratch clone and its bare origin.
+  it("release_tag_pushed_at_head is true only for a pushed tag, the same object on origin, naming HEAD", () => {
+    const dir = mkdtempSync(join(tmpdir(), "caddy-mcp-resume-"));
+    try {
+      const script = [
+        "set -e",
+        'cd "$1"',
+        "git init -q --bare origin.git",
+        "git init -q -b main work && cd work",
+        "git config user.email t@example.com && git config user.name t && git config commit.gpgsign false && git config tag.gpgsign false",
+        "git remote add origin ../origin.git",
+        "git commit -q --allow-empty -m one",
+        "VERSION=1.0.0",
+        "git tag -a v1.0.0 -m v1.0.0",
+        "release_tag_pushed_at_head && echo pushed-before || echo unpushed",
+        "git push -q origin main --follow-tags",
+        "release_tag_pushed_at_head && echo pushed || echo unpushed-after",
+        "git commit -q --allow-empty -m two",
+        "release_tag_pushed_at_head && echo still-at-head || echo moved",
+        "git checkout -q --detach v1.0.0",
+        "git tag -d v1.0.0 >/dev/null && git tag -a v1.0.0 -m other",
+        "release_tag_pushed_at_head && echo same-object || echo other-object",
+        "VERSION=2.0.0",
+        "release_tag_pushed_at_head && echo has-2 || echo no-2",
+      ].join("\n");
+      const { status, stdout } = runShell(releaseSh, ["release_tag_pushed_at_head"], script, [dir]);
+      expect(status).toBe(0);
+      expect(stdout.split(/\r?\n/)).toEqual(["unpushed", "pushed", "moved", "other-object", "no-2"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   // The first mcp_bounded call sets the limit up; a flag inherited from the
