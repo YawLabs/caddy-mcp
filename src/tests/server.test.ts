@@ -48,7 +48,7 @@ afterAll(() => {
  * Connect the real server to a real MCP client over an in-memory transport.
  *
  * Every other test in this suite registers tools against a hand-rolled
- * `{ tool: vi.fn(), resource: vi.fn() }`, which records names and validates
+ * `{ registerTool: vi.fn(), registerResource: vi.fn() }`, which records names and validates
  * NOTHING. The real McpServer converts each zod shape into a JSON Schema at
  * registration time and serializes it on tools/list -- so a schema the SDK
  * rejects passes every mock-based test and throws on first launch. This is the
@@ -82,6 +82,17 @@ describe("server assembly", () => {
     }
   });
 
+  it("gives every tool a human-readable title", async () => {
+    // `title` is optional in the MCP Tool schema, so a typo or a dropped field in
+    // a registerTool config passes every handler test; this reads what a host sees.
+    open = await connectedClient();
+    const { tools } = await open.listTools();
+
+    for (const tool of tools) {
+      expect(tool.title, `${tool.name} has no title`).toBeTruthy();
+    }
+  });
+
   it("serializes every tool's input schema to a valid JSON Schema object", async () => {
     // The assertion a vi.fn() mock cannot make: the zod shape survived
     // conversion and round-tripped through JSON-RPC intact.
@@ -98,20 +109,81 @@ describe("server assembly", () => {
 
   it("exposes the documented required/optional params on a representative tool", async () => {
     // Guards against a schema that serializes but loses its shape --
-    // caddy_reverse_proxy's `from`/`to` are required, `server`/`id` are not.
+    // caddy_reverse_proxy's `from`/`to` are required, `server`/`id`/`listen` are not.
     open = await connectedClient();
     const { tools } = await open.listTools();
     const rp = tools.find((t) => t.name === "caddy_reverse_proxy");
 
     expect(rp).toBeDefined();
     const schema = rp?.inputSchema as { properties?: Record<string, unknown>; required?: string[] };
-    expect(Object.keys(schema.properties ?? {}).sort()).toEqual(["from", "id", "server", "to"]);
+    expect(Object.keys(schema.properties ?? {}).sort()).toEqual(["from", "id", "listen", "server", "to"]);
     expect((schema.required ?? []).sort()).toEqual(["from", "to"]);
+  });
+
+  it("exposes the server's instructions over the handshake", async () => {
+    open = await connectedClient();
+    expect(open.getInstructions()).toContain("confirm=true");
+  });
+
+  it("advertises prompts/list and resource templates over the real transport", async () => {
+    open = await connectedClient();
+    const { prompts } = await open.listPrompts();
+    expect(prompts.map((p) => p.name).sort()).toEqual(["add_reverse_proxy", "enable_https", "rollback_config"]);
+    const { resourceTemplates } = await open.listResourceTemplates();
+    expect(resourceTemplates.map((t) => t.uriTemplate)).toContain("caddy://config/{+path}");
+  });
+
+  it("serves prompts/get for each documented prompt, and rejects a missing required argument", async () => {
+    open = await connectedClient();
+
+    const rp = await open.getPrompt({
+      name: "add_reverse_proxy",
+      arguments: { from: "api.example.com", to: "localhost:3000" },
+    });
+    expect(rp.messages[0]?.content).toMatchObject({ type: "text" });
+    expect(String((rp.messages[0]?.content as { text: string }).text)).toContain("caddy_reverse_proxy");
+
+    const https = await open.getPrompt({ name: "enable_https", arguments: { email: "ops@example.com" } });
+    expect(String((https.messages[0]?.content as { text: string }).text)).toContain('action: "set_email"');
+
+    const rb = await open.getPrompt({ name: "rollback_config" });
+    expect(String((rb.messages[0]?.content as { text: string }).text)).toContain('action: "apply"');
+
+    await expect(open.getPrompt({ name: "enable_https", arguments: {} })).rejects.toThrow(
+      /Invalid arguments for prompt/,
+    );
+  });
+
+  it("advertises caddy_adapt's description as returning 'any warnings', not 'risk warnings'", async () => {
+    open = await connectedClient();
+    const { tools } = await open.listTools();
+    const adapt = tools.find((t) => t.name === "caddy_adapt");
+    expect(adapt?.description).toContain("any warnings");
+    expect(adapt?.description).not.toContain("risk warnings");
+  });
+
+  it("serves structuredContent for caddy_status validated against its outputSchema", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(
+      async () => new Response(JSON.stringify({ apps: { http: { servers: {} } } }), { status: 200 }),
+    ) as any;
+    try {
+      open = await connectedClient();
+      const res = (await open.callTool({ name: "caddy_status", arguments: {} })) as {
+        isError?: boolean;
+        content: Array<{ text: string }>;
+        structuredContent?: { servers: unknown[]; warnings: string[] };
+      };
+      expect(res.isError, res.content[0]?.text).toBeFalsy();
+      expect(res.structuredContent).toEqual({ servers: [], warnings: [] });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   // GHSA-6859-g3p8-jc93 was about what a HOST sees: a client that auto-approves
   // on destructiveHint:false let a root caddy_config_set replace the entire
-  // config unasked. tools.test.ts reads the raw argument handed to server.tool,
+  // config unasked. tools.test.ts reads the raw argument handed to registerTool,
   // which would still pass if the SDK dropped or misread it -- this reads what
   // actually crosses the wire.
   it("advertises caddy_config_set as destructive, with an optional boolean confirm, over tools/list", async () => {
@@ -207,6 +279,104 @@ describe("GHSA-6859-g3p8-jc93 over the real protocol", () => {
     expect(sent).toEqual(["GET /config/", "PATCH /config/"]);
     expect(res.content[0].text).toContain("Replaced the entire config");
     expect(res.content[0].text).toContain("trigger=caddy_config_set");
+  });
+
+  it("sends If-Match on a caddy_config_by_id delete over the wire (D2)", async () => {
+    // The by-id write path used to prime nothing under its own write path, so the
+    // DELETE went out with no If-Match at all. The handler now GETs the write path
+    // first; its ETag is cached under that path and echoed on the DELETE. This is
+    // a wire-level test (real client -> real server -> stub fetch) because the
+    // handler-level tests mock api.configByIdDelete and cannot show the header.
+    const sent: Array<{ method: string; path: string; ifMatch: string | null }> = [];
+    const RESOLVED = "/config/apps/http/servers/srv0/routes/0";
+    const PROBE_ETAG = `"${RESOLVED}/@id abc123"`;
+    const WRITE_ETAG = `"${RESOLVED} abc123"`;
+    globalThis.fetch = vi.fn(async (url: any, opts: any) => {
+      const u = new URL(String(url));
+      const method = opts?.method ?? "GET";
+      sent.push({ method, path: u.pathname, ifMatch: opts?.headers?.["If-Match"] ?? null });
+      if (method === "GET" && u.pathname.endsWith("/%40id")) {
+        // The resolve probe: GET /id/r1/@id, whose ETag carries the resolved path + /@id.
+        return new Response(JSON.stringify({ "@id": "r1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: PROBE_ETAG },
+        });
+      }
+      if (method === "GET") {
+        // The priming GET of the write path /id/r1: Caddy answers with the ETag of
+        // the resolved config path (handleConfig writes r.URL.Path after rewrite).
+        return new Response(JSON.stringify({ "@id": "r1", handle: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", ETag: WRITE_ETAG },
+        });
+      }
+      return new Response(null, { status: 200 });
+    }) as any;
+    open = await connectedClient();
+
+    const res = (await open.callTool({
+      name: "caddy_config_by_id",
+      arguments: { id: "r1", action: "delete", confirm: true },
+    })) as CallResult;
+
+    expect(res.isError, res.content[0]?.text).toBeFalsy();
+    const del = sent.find((s) => s.method === "DELETE");
+    expect(del).toBeDefined();
+    expect(del?.path).toBe("/id/r1");
+    expect(del?.ifMatch).toBe(WRITE_ETAG);
+  });
+
+  it("decodes percent-encoded template variables once before the config read", async () => {
+    // UriTemplate.match returns variables still percent-encoded; api.configGet
+    // encodes each segment again, so without a decode "a b" would be read as a
+    // key literally named "a%20b" and any key with a space would be unreachable.
+    const paths: string[] = [];
+    globalThis.fetch = vi.fn(async (url: any) => {
+      paths.push(new URL(String(url)).pathname);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+    open = await connectedClient();
+
+    const byPath = await open.readResource({ uri: "caddy://config/apps/http/servers/a%20b%2Fc" });
+    // Decoded once ("a b/c"), then api.configGet re-encodes per segment -- the same
+    // reading caddy_config_get gives a path written "a b/c" (%2F is a separator there too).
+    expect(paths.at(-1)).toBe("/config/apps/http/servers/a%20b/c");
+    expect(byPath.contents[0]?.mimeType).toBe("application/json");
+
+    await open.readResource({ uri: "caddy://servers/srv%200/routes" });
+    expect(paths.at(-1)).toBe("/config/apps/http/servers/srv%200/routes");
+  });
+
+  it("surfaces a traversal error from caddy://servers/{name}/routes as an error, not as []", async () => {
+    globalThis.fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: "invalid traversal path at: config/apps/http/servers/typo/routes" }), {
+          status: 400,
+        }),
+    ) as any;
+    open = await connectedClient();
+
+    const res = await open.readResource({ uri: "caddy://servers/typo/routes" });
+    const item = res.contents[0];
+    expect(item?.mimeType).toBe("text/plain");
+    expect(item && "text" in item ? item.text : "").toMatch(/^Error: .*invalid traversal path/);
+  });
+
+  it("serves structuredContent for caddy_config_get validated against its outputSchema", async () => {
+    globalThis.fetch = vi.fn(async (url: any) => {
+      const pathname = new URL(String(url)).pathname;
+      const body = pathname === "/config/apps" ? { http: {} } : { apps: { http: {} } };
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as any;
+    open = await connectedClient();
+
+    const res = (await open.callTool({ name: "caddy_config_get", arguments: { path: "apps" } })) as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+      structuredContent?: { data: unknown };
+    };
+    expect(res.isError, res.content[0]?.text).toBeFalsy();
+    expect(res.structuredContent).toEqual({ data: { http: {} } });
   });
 });
 

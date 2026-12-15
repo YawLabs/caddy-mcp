@@ -188,25 +188,218 @@ function placeholderInPortOrNetwork(entry: string): boolean {
  * compare the raw string, so a placeholder host matcher is matched literally
  * against `skip` -- the closest a config reader can get without provisioning.
  */
-function hasQualifyingHost(routes: unknown[], skip: Set<string>): boolean {
+function qualifyingHosts(routes: unknown[], skip: Set<string>): string[] {
+  const hosts: string[] = [];
   for (const route of routes) {
     if (!route || typeof route !== "object") continue;
     const matcherSets = (route as { match?: unknown }).match;
     if (!Array.isArray(matcherSets)) continue;
     for (const set of matcherSets) {
       if (!set || typeof set !== "object") continue;
-      const hosts = (set as { host?: unknown }).host;
-      if (!Array.isArray(hosts)) continue;
-      for (const host of hosts) {
-        if (typeof host === "string" && !skip.has(host)) return true;
+      const list = (set as { host?: unknown }).host;
+      if (!Array.isArray(list)) continue;
+      for (const host of list) {
+        if (typeof host === "string" && !skip.has(host)) hosts.push(host);
       }
     }
   }
-  return false;
+  return hosts;
+}
+
+function hasQualifyingHost(routes: unknown[], skip: Set<string>): boolean {
+  return qualifyingHosts(routes, skip).length > 0;
+}
+
+/** Whether a host name is a Tailscale MagicDNS name (`*.ts.net`, `isTailscaleDomain` in Caddy's autohttps.go). */
+function isTailscaleHost(host: string): boolean {
+  return host.toLowerCase().endsWith(".ts.net");
 }
 
 /**
- * Summarize one server entry for caddy_status / caddy_list_servers.
+ * Tailnet IP prefixes: Tailscale allocates from 100.64.0.0/10 (CGNAT) and its
+ * IPv6 ULA fd7a:115c:a1e0::/48. Used to spot a listen address that is the
+ * tailnet interface, and to warn when a route's private_ranges guard does not
+ * cover tailnet peers (caddyserver/caddy#5133: Caddy's PrivateRangesCIDR omits
+ * 100.64.0.0/10 and the Tailscale IPv6 prefix).
+ */
+const TAILNET_V4 = "100.64.0.0/10";
+const TAILNET_V6 = "fd7a:115c:a1e0::/48";
+
+/**
+ * Whether a listen string binds the tailnet interface. Two shapes count:
+ *   - a raw address in Tailscale's CGNAT range (100.64.0.0/10) or its IPv6 ULA
+ *     prefix (fd7a:115c:a1e0::/48), e.g. "100.64.0.5:443" / "[fd7a:115c:a1e0::1]:443";
+ *   - the caddy-tailscale plugin's network address, e.g. "tailscale/node:443"
+ *     (the tool's own `listen` description advertises this spelling), whose
+ *     network prefix is "tailscale".
+ */
+function isTailnetListen(entry: string): boolean {
+  const slash = entry.indexOf("/");
+  if (slash > 0 && entry.slice(0, slash).toLowerCase() === "tailscale") return true;
+  const rest = slash >= 0 ? entry.slice(slash + 1) : entry;
+  const host = rest.startsWith("[") ? rest.slice(1, rest.indexOf("]")) : rest.slice(0, rest.lastIndexOf(":"));
+  if (!host) return false;
+  const lower = host.toLowerCase();
+  if (lower.startsWith("fd7a:115c:a1e0:")) return true;
+  const m = lower.match(/^(\d+)\.(\d+)\./);
+  if (!m) return false;
+  const first = Number(m[1]);
+  const second = Number(m[2]);
+  return first === 100 && second >= 64 && second <= 127;
+}
+
+/** Caddy's `private_ranges` shortcut list (internal/ranges.go PrivateRangesCIDR, v2.11.4). */
+const CADDY_PRIVATE_RANGES = ["192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8", "127.0.0.1/8", "fd00::/8", "::1"];
+
+/** Whether a ranges list is (a superset of) Caddy's private_ranges expansion, without any tailnet prefix. */
+function isPrivateRangesWithoutTailnet(ranges: unknown[]): boolean {
+  const set = new Set(ranges.filter((r): r is string => typeof r === "string"));
+  if (!CADDY_PRIVATE_RANGES.every((r) => set.has(r))) return false;
+  const hasTailnet = [...set].some((r) => r === TAILNET_V4 || r === TAILNET_V6 || r === "100.64.0.0/10");
+  return !hasTailnet;
+}
+
+/** Whether a route's matcher sets carry a qualifying `*.ts.net` host (top-level only; recursion is separate). */
+function routesHaveTailscaleHost(routes: unknown[]): boolean {
+  return routes.some((r) => {
+    if (!r || typeof r !== "object") return false;
+    const sets = (r as { match?: unknown }).match;
+    if (!Array.isArray(sets)) return false;
+    const hasHost = sets.some((s) => {
+      const hosts = s && typeof s === "object" ? (s as { host?: unknown }).host : undefined;
+      return Array.isArray(hosts) && hosts.some((h) => typeof h === "string" && isTailscaleHost(h));
+    });
+    if (hasHost) return true;
+    return nestedRoutes(r).some((nested) => routesHaveTailscaleHost(nested));
+  });
+}
+
+/**
+ * The route arrays held inside a route's `subroute` handlers (Caddyfile `handle`
+ * / `handle_path` become `handle: [{ handler: "subroute", routes: [...] }]`).
+ * Only `subroute` carries nested routes; other handlers may hold config that
+ * looks like one, which this deliberately ignores.
+ */
+function nestedRoutes(route: unknown): unknown[][] {
+  if (!route || typeof route !== "object") return [];
+  const handle = (route as { handle?: unknown }).handle;
+  if (!Array.isArray(handle)) return [];
+  const out: unknown[][] = [];
+  for (const h of handle) {
+    if (h && typeof h === "object" && (h as { handler?: unknown }).handler === "subroute") {
+      const inner = (h as { routes?: unknown }).routes;
+      if (Array.isArray(inner)) out.push(inner);
+    }
+  }
+  return out;
+}
+
+/**
+ * Routes whose remote_ip/client_ip guard uses the private_ranges expansion
+ * (which does NOT include 100.64.0.0/10, caddy#5133) on a server that serves
+ * the tailnet -- either a tailnet listen address or a *.ts.net host. Such a
+ * guard quietly rejects tailnet peers as non-private. Recurses into `subroute`
+ * handlers (Caddyfile `handle` blocks). Returns one string per offending route,
+ * numbered by its 0-based `routes[]` index (nested routes as `route 0/subroute 0`)
+ * -- the same index caddy_list_routes prints as "Route N" and the config path
+ * `routes/N` uses.
+ */
+function privateRangesTailnetWarnings(routes: unknown[], listen: unknown[]): string[] {
+  const tailnetFacing =
+    listen.some((e) => typeof e === "string" && isTailnetListen(e)) || routesHaveTailscaleHost(routes);
+  if (!tailnetFacing) return [];
+  const out: string[] = [];
+  const scan = (routeList: unknown[], prefix: string): void => {
+    routeList.forEach((r, i) => {
+      if (!r || typeof r !== "object") return;
+      const label = `${prefix}${i}`;
+      const sets = (r as { match?: unknown }).match;
+      if (Array.isArray(sets)) {
+        for (const s of sets) {
+          if (!s || typeof s !== "object") continue;
+          for (const key of ["remote_ip", "client_ip"] as const) {
+            const m = (s as Record<string, unknown>)[key];
+            const ranges = m && typeof m === "object" ? (m as { ranges?: unknown }).ranges : undefined;
+            if (Array.isArray(ranges) && isPrivateRangesWithoutTailnet(ranges)) {
+              out.push(`route ${label} uses ${key} private_ranges, which omits the tailnet prefix ${TAILNET_V4}`);
+            }
+          }
+        }
+      }
+      for (const nested of nestedRoutes(r)) scan(nested, `${label}/subroute `);
+    });
+  };
+  scan(routes, "");
+  return out;
+}
+
+/**
+ * Structured companion to describeServer: the same facts as typed fields, so a
+ * host can consume caddy_status / caddy_list_servers via structuredContent
+ * instead of re-parsing the one-line text. `tls` is computeTlsLabel's string,
+ * Tailscale suffix included -- the same label describeServer prints.
+ */
+interface ServerSummary {
+  routes: number;
+  listen: string[];
+  tls: string;
+  tailscaleHost: boolean;
+  tailnetListen: boolean;
+}
+
+function summarizeServer(
+  rawValue: unknown,
+  httpPort: number = DEFAULT_HTTP_PORT,
+  httpsPort: number = DEFAULT_HTTPS_PORT,
+): ServerSummary {
+  const raw: CaddyServerSummary =
+    rawValue !== null && typeof rawValue === "object" && !Array.isArray(rawValue)
+      ? (rawValue as CaddyServerSummary)
+      : {};
+  const listen: string[] = Array.isArray(raw.listen) ? raw.listen.map(String) : [];
+  const routes: unknown[] = Array.isArray(raw.routes) ? raw.routes : [];
+  const skip = new Set<string>(
+    Array.isArray((raw.automatic_https as CaddyAutoHttps | undefined)?.skip)
+      ? ((raw.automatic_https as CaddyAutoHttps).skip as unknown[]).filter((s): s is string => typeof s === "string")
+      : [],
+  );
+  const tailscaleHost = qualifyingHosts(routes, skip).some(isTailscaleHost);
+  return {
+    routes: routes.length,
+    listen,
+    tls: computeTlsLabel(rawValue, httpPort, httpsPort, tailscaleHost),
+    tailscaleHost,
+    tailnetListen: listen.some(isTailnetListen),
+  };
+}
+
+/**
+ * Whether a TLS label describes a server that actually serves TLS: a plain
+ * `enabled` (policies, or no socket on the HTTP port), the `mixed` arm (TLS on
+ * the non-HTTP listeners), and both `auto (HTTPS...)` arms. The `off` and
+ * `n/a` labels, `enabled (no listener gets TLS: ...)` (policies configured but
+ * every socket on the HTTP port), and `unknown (placeholder in listen; ...)`
+ * either say no TLS is served or do not say, so they get no Tailscale note.
+ */
+const TLS_LABEL_SERVES_TLS = /^(enabled(?! \(no listener gets TLS)|mixed|auto \(HTTPS)/;
+
+function describeServer(
+  rawValue: unknown,
+  httpPort: number = DEFAULT_HTTP_PORT,
+  httpsPort: number = DEFAULT_HTTPS_PORT,
+): string {
+  const s = summarizeServer(rawValue, httpPort, httpsPort);
+  // Only append the suffix when a listener actually is the tailnet interface;
+  // leave every other line byte-identical to before (tests pin these strings).
+  const tailnet = s.listen.filter(isTailnetListen);
+  const listenStr =
+    (s.listen.length > 0 ? s.listen.join(", ") : "none") +
+    (tailnet.length > 0 ? ` (tailnet interface: ${tailnet.join(", ")})` : "");
+  return `${s.routes} route(s), listen: ${listenStr}, TLS: ${s.tls}`;
+}
+
+/**
+ * The TLS label for a stored server config.
  *
  * The TLS label is the stored-config form of Caddy's own decision, not a
  * listen-port guess. Through 2.5.3 this tested the listen strings for ":443",
@@ -251,11 +444,18 @@ function hasQualifyingHost(routes: unknown[], skip: Set<string>): boolean {
  * raw string exactly as Caddy does, but the per-socket step does not, so every
  * label that goes through perListener becomes "unknown (placeholder in listen;
  * ...)". See placeholderInPortOrNetwork.
+ *
+ * The Tailscale suffix: when `tailscaleHost` is true and the label says the server
+ * serves TLS, the label is suffixed with the Tailscale certificate-manager
+ * note -- the suffix lives HERE rather than in describeServer so it also
+ * reaches caddy_status / caddy_list_servers `structuredContent.servers[].tls`,
+ * which carries the same label string.
  */
-function describeServer(
+function computeTlsLabel(
   rawValue: unknown,
   httpPort: number = DEFAULT_HTTP_PORT,
   httpsPort: number = DEFAULT_HTTPS_PORT,
+  tailscaleHost = false,
 ): string {
   // The config body is whatever the admin API returned, not a validated shape --
   // a malformed entry ("srv0": null, or a string) must render, not throw.
@@ -357,12 +557,30 @@ function describeServer(
   // only shows up in hand-written JSON.) Verified against Caddy 2.11.4: a server
   // with routes but no listen loaded, logged "server running" with no address,
   // and nothing answered on :80, :443, :2015 or :8080.
-  const listenStr = listen.length > 0 ? listen.map(String).join(", ") : "none";
-  return `${routes.length} route(s), listen: ${listenStr}, TLS: ${tls}`;
+  //
+  // B1: a *.ts.net host is not ACME-managed. Caddy's autohttps puts tailscale
+  // names in their own policy carrying the tls.get_certificate.tailscale manager
+  // (autohttps.go:788-803, v2.11.4), fetched at handshake time -- so say so
+  // rather than implying ACME. Only when TLS is actually served: the plain
+  // `enabled`, `mixed` and both `auto (HTTPS...)` arms -- whatever the port or
+  // a placeholder -- and not the `off` / `n/a` arms or the all-on-HTTP-port
+  // `enabled (no listener gets TLS: ...)` one (on `:8443` with no host matcher
+  // Caddy serves plain HTTP, so there is no certificate to explain).
+  if (tailscaleHost && TLS_LABEL_SERVES_TLS.test(tls)) {
+    tls += " -- includes a *.ts.net host: TLS via Caddy's Tailscale certificate manager, NOT ACME";
+  }
+  return tls;
 }
 
 /** Default max_lines for caddy_metrics. Prometheus output on busy servers can be megabytes; 500 lines is enough to skim. */
 export const METRICS_DEFAULT_MAX_LINES = 500;
+
+/**
+ * Hard upper bound for caddy_metrics `max_lines`. The tool exists because the
+ * raw body can be megabytes; without a ceiling an agent asking for 1,000,000
+ * lines would pull the whole body into context.
+ */
+export const METRICS_MAX_LINES_CAP = 10000;
 
 /**
  * Extract the metric name from a Prometheus exposition line.
@@ -485,11 +703,29 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 }
 
 export function registerOperationalTools(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "caddy_status",
-    "Check Caddy connectivity and get a config summary: servers, routes, listen addresses, and TLS status.",
-    {},
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    {
+      title: "Caddy status",
+      description:
+        "Check Caddy connectivity and get a config summary: servers, routes, listen addresses, and TLS status.",
+      inputSchema: {},
+      outputSchema: {
+        servers: z.array(
+          z.object({
+            name: z.string(),
+            routes: z.number(),
+            listen: z.array(z.string()),
+            tls: z.string(),
+            tailscaleHost: z.boolean(),
+            tailnetListen: z.boolean(),
+          }),
+        ),
+        acmeEmail: z.string().optional(),
+        warnings: z.array(z.string()),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
     async () => {
       const res = await api.configGet<CaddyConfigShape>();
       if (!res.ok) return formatResult(res);
@@ -509,6 +745,15 @@ export function registerOperationalTools(server: McpServer) {
       const httpsPort = appPort(httpApp?.https_port, DEFAULT_HTTPS_PORT);
 
       const lines: string[] = ["Caddy is running", ""];
+      const summaries: Array<{
+        name: string;
+        routes: number;
+        listen: string[];
+        tls: string;
+        tailscaleHost: boolean;
+        tailnetListen: boolean;
+      }> = [];
+      const warnings: string[] = [];
 
       if (rawServers !== undefined && rawServers !== null && !isRecord(rawServers)) {
         lines.push(
@@ -518,23 +763,63 @@ export function registerOperationalTools(server: McpServer) {
         lines.push("No HTTP servers configured");
       } else {
         for (const name of serverNames) {
+          const summary = summarizeServer(servers[name], httpPort, httpsPort);
+          summaries.push({ name, ...summary });
           lines.push(`Server "${name}": ${describeServer(servers[name], httpPort, httpsPort)}`);
+          const srvRaw = servers[name];
+          if (srvRaw && typeof srvRaw === "object" && !Array.isArray(srvRaw)) {
+            const s = srvRaw as { routes?: unknown; listen?: unknown };
+            const warns = privateRangesTailnetWarnings(
+              Array.isArray(s.routes) ? s.routes : [],
+              Array.isArray(s.listen) ? s.listen : [],
+            );
+            for (const w of warns) {
+              warnings.push(`${name}: ${w}`);
+              lines.push(`  Note (${name}): ${w}`);
+            }
+          }
         }
       }
 
       const emailLine = acmeEmailLine(config.apps?.tls?.automation?.policies);
       if (emailLine) lines.push(`\n${emailLine}`);
+      const policies = config.apps?.tls?.automation?.policies;
+      const walk = firstPolicyIssuer(policies);
+      const emailValue = walk.ok && typeof walk.issuer.email === "string" ? walk.issuer.email : undefined;
 
-      return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+      return {
+        content: [{ type: "text" as const, text: lines.join("\n") }],
+        structuredContent: {
+          servers: summaries,
+          ...(emailValue !== undefined ? { acmeEmail: emailValue } : {}),
+          warnings,
+        },
+      };
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_list_servers",
-    "List all configured HTTP servers with their names, listen addresses, route counts, and TLS status. Use this to discover server names before calling route tools. " +
-      "The TLS label assumes Caddy's default http_port 80 and https_port 443: on a config that sets a custom apps/http http_port or https_port it can be wrong, so use caddy_status, which reads them, for an accurate label.",
-    {},
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    {
+      title: "List servers",
+      description:
+        "List all configured HTTP servers with their names, listen addresses, route counts, and TLS status. Use this to discover server names before calling route tools. " +
+        "The TLS label assumes Caddy's default http_port 80 and https_port 443: on a config that sets a custom apps/http http_port or https_port it can be wrong, so use caddy_status, which reads them, for an accurate label.",
+      inputSchema: {},
+      outputSchema: {
+        servers: z.array(
+          z.object({
+            name: z.string(),
+            routes: z.number(),
+            listen: z.array(z.string()),
+            tls: z.string(),
+            tailscaleHost: z.boolean(),
+            tailnetListen: z.boolean(),
+          }),
+        ),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
     async () => {
       const res = await api.configGet<unknown>("apps/http/servers");
       // A config-less Caddy has no `apps` key at all, so this read fails the path
@@ -548,7 +833,10 @@ export function registerOperationalTools(server: McpServer) {
       // servers are configured. That makes the friendly answer honest here rather
       // than a guess. caddy_status already reports it this way for the same state.
       if (api.isMissingConfigPath(res)) {
-        return { content: [{ type: "text" as const, text: "No HTTP servers configured" }] };
+        return {
+          content: [{ type: "text" as const, text: "No HTTP servers configured" }],
+          structuredContent: { servers: [] },
+        };
       }
       if (!res.ok) return formatResult(res);
 
@@ -556,12 +844,18 @@ export function registerOperationalTools(server: McpServer) {
       if (rawServers !== undefined && rawServers !== null && !isRecord(rawServers)) {
         // Object.keys on a string or array would list character / index "servers".
         const got = Array.isArray(rawServers) ? "array" : typeof rawServers;
-        return { content: [{ type: "text" as const, text: `apps/http/servers is not an object (got ${got})` }] };
+        return {
+          content: [{ type: "text" as const, text: `apps/http/servers is not an object (got ${got})` }],
+          structuredContent: { servers: [] },
+        };
       }
       const servers: Record<string, unknown> = isRecord(rawServers) ? rawServers : {};
       const names = Object.keys(servers);
       if (names.length === 0) {
-        return { content: [{ type: "text" as const, text: "No HTTP servers configured" }] };
+        return {
+          content: [{ type: "text" as const, text: "No HTTP servers configured" }],
+          structuredContent: { servers: [] },
+        };
       }
 
       // Deliberately still reading "apps/http/servers" and taking describeServer's
@@ -573,72 +867,110 @@ export function registerOperationalTools(server: McpServer) {
       // the wrong TLS label here -- caddy_status reads the whole config and gets it
       // right, so the accurate answer is one tool call away.
       const lines = names.map((name) => `  ${name}: ${describeServer(servers[name])}`);
+      const summaries = names.map((name) => ({ name, ...summarizeServer(servers[name]) }));
       return {
         content: [{ type: "text" as const, text: `HTTP Servers:\n${lines.join("\n")}` }],
+        structuredContent: { servers: summaries },
       };
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_upstreams",
-    "Caddy's /reverse_proxy/upstreams array (address, num_requests, fails), returned verbatim. " +
-      "On Caddy 2.11.2+ it is not the configured upstream list. Dynamic-upstream backends stay listed about 1 h " +
-      "(up to ~65 min) after the dynamic source last returned them, even after a config change removes them, " +
-      "so an address may appear that no current config references. A backend with requests in flight can appear " +
-      "twice when its resolved address differs from the entry's text (dynamic upstreams, tcp/ or unix// dials, " +
-      "placeholder dials). That extra copy always shows fails 0 and repeats num_requests, so do not sum " +
-      "num_requests across entries.",
-    {},
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    async () => formatResult(await api.getUpstreams()),
+    {
+      title: "Proxy upstreams",
+      description:
+        "Caddy's /reverse_proxy/upstreams array (address, num_requests, fails), returned verbatim. " +
+        "On Caddy 2.11.2+ it is not the configured upstream list. Dynamic-upstream backends stay listed about 1 h " +
+        "(up to ~65 min) after the dynamic source last returned them, even after a config change removes them, " +
+        "so an address may appear that no current config references. A backend with requests in flight can appear " +
+        "twice when its resolved address differs from the entry's text (dynamic upstreams, tcp/ or unix// dials, " +
+        "placeholder dials). That extra copy always shows fails 0 and repeats num_requests, so do not sum " +
+        "num_requests across entries.",
+      inputSchema: {},
+      outputSchema: {
+        upstreams: z.array(
+          z.object({
+            address: z.string(),
+            num_requests: z.number(),
+            fails: z.number(),
+          }),
+        ),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async () => {
+      const res = await api.getUpstreams();
+      if (!res.ok) return formatResult(res);
+      const entries = Array.isArray(res.data) ? res.data : [];
+      const upstreams = entries.map((e: any) => ({
+        address: String(e?.address ?? ""),
+        num_requests: Number(e?.num_requests ?? 0),
+        fails: Number(e?.fails ?? 0),
+      }));
+      return { ...formatResult(res), structuredContent: { upstreams } };
+    },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_pki",
-    "Get PKI certificate authority info or the CA certificate chain.",
     {
-      ca: z
-        .string()
-        // Same rule as server names and @ids: a CA id is a key under
-        // apps/pki/certificate_authorities, so a dotted id is legitimate, while an
-        // all-dot one would be a traversal segment in /pki/ca/<id>.
-        .regex(NAME_PATTERN)
-        .optional()
-        .default("local")
-        .describe("CA ID (default: 'local')"),
-      certificates: z.boolean().optional().default(false).describe("If true, return the full CA certificate chain"),
+      title: "PKI certificate authority",
+      description:
+        "Get PKI certificate authority info or the CA certificate chain. " +
+        "Note: reading the default CA 'local' (GET /pki/ca/local) provisions it if it has not been created yet, " +
+        "so a first read can write the CA's root certificate to storage -- the read is not entirely side-effect free.",
+      inputSchema: {
+        ca: z
+          .string()
+          // Same rule as server names and @ids: a CA id is a key under
+          // apps/pki/certificate_authorities, so a dotted id is legitimate, while an
+          // all-dot one would be a traversal segment in /pki/ca/<id>.
+          .regex(NAME_PATTERN)
+          .optional()
+          .default("local")
+          .describe("CA ID (default: 'local')"),
+        certificates: z.boolean().optional().default(false).describe("If true, return the full CA certificate chain"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async ({ ca, certificates }) => {
       const res = certificates ? await api.getPkiCertificates(ca) : await api.getPki(ca);
       return formatResult(res);
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_metrics",
-    "Get Prometheus metrics from Caddy. Shows request counts, durations, TLS handshake stats, active connections, and more. " +
-      "Output can be megabytes on busy servers -- use `filter` to keep only metrics whose name contains a substring " +
-      "(e.g. 'http_requests' or 'tls'); HELP/TYPE comment lines for retained metrics are kept. " +
-      "Filter-mode drops blank lines and free-form '# comment' lines, keeping only '# HELP'/'# TYPE' lines for matching metrics; the '# EOF' end-of-file marker is always preserved. " +
-      "Use `max_lines` to cap the response (default 500); a trailing comment reports how many lines were dropped.",
     {
-      filter: z
-        .string()
-        .optional()
-        .describe(
-          "Substring to match against metric names. Keeps sample lines whose metric name contains this substring, " +
-            "plus their `# HELP` and `# TYPE` comment lines. Empty/absent = no filtering. " +
-            "Label values are NOT matched -- use a Prometheus-aware client for label filtering.",
-        ),
-      max_lines: z
-        .number()
-        .int()
-        .positive()
-        .optional()
-        .describe("Maximum number of output lines (default 500). Excess lines are dropped and a summary is appended."),
+      title: "Prometheus metrics",
+      description:
+        "Get Prometheus metrics from Caddy. Shows request counts, durations, TLS handshake stats, active connections, and more. " +
+        "Output can be megabytes on busy servers -- use `filter` to keep only metrics whose name contains a substring " +
+        "(e.g. 'http_requests' or 'tls'); HELP/TYPE comment lines for retained metrics are kept. " +
+        "Filter-mode drops blank lines and free-form '# comment' lines, keeping only '# HELP'/'# TYPE' lines for matching metrics; the '# EOF' end-of-file marker is always preserved. " +
+        "Use `max_lines` to cap the response (default 500); a trailing comment reports how many lines were dropped.",
+      inputSchema: {
+        filter: z
+          .string()
+          .optional()
+          .describe(
+            "Substring to match against metric names. Keeps sample lines whose metric name contains this substring, " +
+              "plus their `# HELP` and `# TYPE` comment lines. Empty/absent = no filtering. " +
+              "Label values are NOT matched -- use a Prometheus-aware client for label filtering.",
+          ),
+        max_lines: z
+          .number()
+          .int()
+          .positive()
+          .max(METRICS_MAX_LINES_CAP)
+          .optional()
+          .describe(
+            `Maximum number of output lines (default 500, hard cap ${METRICS_MAX_LINES_CAP}). Excess lines are dropped and a summary is appended.`,
+          ),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async ({ filter, max_lines }) => {
       const res = await api.getMetrics();
       if (!res.ok) return formatResult(res);
@@ -661,11 +993,14 @@ export function registerOperationalTools(server: McpServer) {
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_stop",
-    "Gracefully shut down the Caddy server. Requires confirm=true to prevent accidental shutdown.",
-    { confirm: z.boolean().describe("Must be true to confirm shutdown") },
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    {
+      title: "Stop Caddy",
+      description: "Gracefully shut down the Caddy server. Requires confirm=true to prevent accidental shutdown.",
+      inputSchema: { confirm: z.boolean().describe("Must be true to confirm shutdown") },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
     async ({ confirm }) => {
       if (!confirm) {
         return {

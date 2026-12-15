@@ -451,6 +451,25 @@ async function appendRoute(srv: string, route: Record<string, unknown>): Promise
 }
 
 /**
+ * Create a server with the given listen addresses and `routes: [route]` in ONE
+ * strictly-create PUT, for caddy_reverse_proxy's optional `listen` argument.
+ * Used only after the POST into the server's routes came back parent-missing,
+ * i.e. the server does not exist. PUT creates missing `apps`/`http`/`servers`
+ * parents and answers 409 if the server was created concurrently (never
+ * overwrites it). A listener may be a tailnet address ("100.x.y.z:443",
+ * "[fd7a:115c:a1e0::1]:443") or a Caddy network address such as the
+ * caddy-tailscale plugin's "tailscale/<node>:443" -- rendered verbatim, the
+ * same way Caddy stores srv.listen.
+ */
+async function createServerWithRoute(
+  srv: string,
+  listen: string[],
+  route: Record<string, unknown>,
+): Promise<ApiResponse> {
+  return api.configPut(`apps/http/servers/${srv}`, { listen, routes: [route] });
+}
+
+/**
  * A Caddy route always carries a top-level `handle` array. Other config
  * objects an @id can point at -- TLS issuers, server blocks, listener entries,
  * individual handler configs nested elsewhere -- do not. We use this to refuse
@@ -568,45 +587,58 @@ function serverNullError(srv: string) {
 }
 
 export function registerRouteTools(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "caddy_reverse_proxy",
-    "Add a reverse proxy route. The most common operation — just specify where traffic comes from and where it goes. Example: from='api.local' to=['localhost:3000']. " +
-      "When `id` is OMITTED the route is appended to the server's routes array — calling the tool twice with the same args produces TWO duplicate routes (non-idempotent). " +
-      "When `id` is SUPPLIED the route is written via PATCH under that @id, so repeat calls REPLACE in place (idempotent). " +
-      "Strongly recommended: supply a stable `id` for any route managed from automation or production tooling. " +
-      "Note: @ids are config-global in Caddy (NOT route-scoped). If `id` collides with an @id used by a non-route object (TLS issuer, server, etc.) the call refuses with an error rather than clobbering it. Once an @id is registered to a route under one server, subsequent calls update that route in place regardless of the `server` argument. " +
-      "Upstream scheme is honored: an `https://` upstream gets a TLS transport and defaults to port 443, an `http://` one defaults to port 80, and anything else is dialed in the clear as written. A `to` list that MIXES https:// and non-https entries is refused — the TLS transport applies to the whole handler, not per-upstream — so split those into two routes or use caddy_add_route.",
     {
-      from: z
-        .string()
-        .min(1)
-        .describe(
-          "Domain, path, or domain/path to match (e.g., 'api.local', '/api/*', 'app.local/ws'). A bare '/' path means every path: '/' alone writes a catch-all route (no matcher), and 'example.com/' matches every path on that host. To match only the literal root request, use caddy_add_route with path ['/'].",
-        ),
-      to: z
-        .array(z.string().min(1))
-        .min(1)
-        .describe(
-          "Upstream addresses, at least one (e.g., ['localhost:3000', 'localhost:3001']). An 'https://' prefix dials the upstream over TLS (port 443 unless one is given); 'http://' dials in the clear (port 80 unless one is given); a bare address is dialed in the clear exactly as written. Do not mix https:// and non-https entries in one call. An http(s):// entry with a path, query or fragment is refused: a dial is host and port only, so rewrite the path with a separate handler instead.",
-        ),
-      server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
-      id: z
-        .string()
-        .regex(NAME_PATTERN)
-        .optional()
-        .describe(
-          "Optional stable @id for the route. When set, repeat calls REPLACE the route in place (idempotent). When omitted, the route is APPENDED — calling twice with identical args creates a duplicate route. @ids are config-global in Caddy: if this id is already used by a non-route object the call refuses rather than clobbering it.",
-        ),
+      title: "Add reverse proxy",
+      description:
+        "Add a reverse proxy route (e.g. from='api.local' to=['localhost:3000']). " +
+        "With `id`: written via PATCH under that @id, so repeat calls REPLACE in place (idempotent; strongly recommended for managed routes). " +
+        "Without `id`: APPENDED — calling twice duplicates the route (non-idempotent). " +
+        "@ids are config-global: an `id` colliding with a non-route object is refused, and an @id already on a route updates that route in place regardless of `server`. " +
+        "Upstream scheme is honored: `https://` gets TLS + port 443, `http://` gets port 80, anything else is dialed in the clear as written. Mixing https:// and non-https in `to` is refused (the TLS transport covers the whole handler) — split into two routes or use caddy_add_route.",
+      inputSchema: {
+        from: z
+          .string()
+          .min(1)
+          .describe(
+            "Domain, path, or domain/path to match (e.g., 'api.local', '/api/*', 'app.local/ws'). A bare '/' path means every path: '/' alone writes a catch-all route (no matcher), and 'example.com/' matches every path on that host. To match only the literal root request, use caddy_add_route with path ['/'].",
+          ),
+        to: z
+          .array(z.string().min(1))
+          .min(1)
+          .describe(
+            "Upstream addresses, at least one (e.g., ['localhost:3000', 'localhost:3001']). An 'https://' prefix dials the upstream over TLS (port 443 unless one is given); 'http://' dials in the clear (port 80 unless one is given); a bare address is dialed in the clear exactly as written. Do not mix https:// and non-https entries in one call. An http(s):// entry with a path, query or fragment is refused: a dial is host and port only, so rewrite the path with a separate handler instead.",
+          ),
+        server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
+        id: z
+          .string()
+          .regex(NAME_PATTERN)
+          .optional()
+          .describe(
+            "Optional stable @id for the route. When set, repeat calls REPLACE the route in place (idempotent). When omitted, the route is APPENDED — calling twice with identical args creates a duplicate route. @ids are config-global in Caddy: if this id is already used by a non-route object the call refuses rather than clobbering it.",
+          ),
+        listen: z
+          .array(z.string().min(1))
+          .min(1)
+          .optional()
+          .describe(
+            "Optional listen addresses for the `server` (e.g., [':443'], ['100.64.0.5:443'] for the tailnet interface, or the caddy-tailscale plugin's ['tailscale/node:443']). " +
+              "When the server does not exist, this tool creates it with these addresses and this route in one strictly-create PUT (never overwrites an existing server). " +
+              "Ignored when the server already exists.",
+          ),
+      },
+      annotations:
+        // destructiveHint is TRUE because the hint covers the whole tool and a host
+        // gates on it before it can see whether the call carries an `id`: with one,
+        // an existing route under that @id is REPLACED wholesale by a PATCH -- its
+        // matchers, its handlers, a subroute holding a whole site's nested routes,
+        // all of it -- which is not the "only additive updates" MCP reserves
+        // destructiveHint:false for. Without an `id` the call only appends. Same
+        // worst-case rule as caddy_config_set and caddy_config_by_id.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    // destructiveHint is TRUE because the hint covers the whole tool and a host
-    // gates on it before it can see whether the call carries an `id`: with one,
-    // an existing route under that @id is REPLACED wholesale by a PATCH -- its
-    // matchers, its handlers, a subroute holding a whole site's nested routes,
-    // all of it -- which is not the "only additive updates" MCP reserves
-    // destructiveHint:false for. Without an `id` the call only appends. Same
-    // worst-case rule as caddy_config_set and caddy_config_by_id.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    async ({ from, to, server: srv, id }) => {
+    async ({ from, to, server: srv, id, listen }) => {
       // Trim before parsing so surrounding whitespace doesn't become part of a
       // matcher: "  /api" is a legitimate path, but parsing it untrimmed yields
       // host ["   "] alongside it.
@@ -730,6 +762,20 @@ export function registerRouteTools(server: McpServer) {
         // POST failed -- parent-missing now genuinely means the server doesn't
         // exist (the @id is confirmed-absent by the GET above).
         if (isParentMissing(postRes)) {
+          if (listen) {
+            const created = await createServerWithRoute(srv, listen, route);
+            if (created.ok) {
+              return {
+                content: [
+                  {
+                    type: "text" as const,
+                    text: `Server "${srv}" created on ${listen.join(", ")} with route @id="${id}": ${from} → ${cleanedTo.join(", ")}`,
+                  },
+                ],
+              };
+            }
+            return formatResult(created);
+          }
           return serverNotFoundError(srv, "caddy_reverse_proxy");
         }
         return formatResult(postRes);
@@ -739,42 +785,72 @@ export function registerRouteTools(server: McpServer) {
         return { content: [{ type: "text" as const, text: `Route added: ${from} → ${cleanedTo.join(", ")}` }] };
       }
       if (isParentMissing(res)) {
+        if (listen) {
+          const created = await createServerWithRoute(srv, listen, route);
+          if (created.ok) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `Server "${srv}" created on ${listen.join(", ")} with route: ${from} → ${cleanedTo.join(", ")}`,
+                },
+              ],
+            };
+          }
+          return formatResult(created);
+        }
         return serverNotFoundError(srv, "caddy_reverse_proxy");
       }
       return formatResult(res);
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_add_route",
-    "Add a route with full control over match conditions and handlers. Supports any Caddy handler (reverse_proxy, file_server, static_response, redirect, encode, headers, etc.).",
     {
-      match: z
-        .array(z.record(z.string(), z.any()))
-        .describe("Array of match objects (e.g., [{ host: ['example.com'], path: ['/api/*'] }])"),
-      handle: z
-        .array(z.record(z.string(), z.any()))
-        .describe("Array of handler objects (e.g., [{ handler: 'file_server', root: '/var/www' }])"),
-      server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
-      terminal: z.boolean().optional().default(true).describe("Stop processing further routes after this one matches"),
-      id: z
-        .string()
-        .regex(NAME_PATTERN)
-        .optional()
-        .describe(
-          'Optional @id for the route, so caddy_remove_route / caddy_config_by_id can address it stably. This tool always APPENDS: if the @id is already in use anywhere in the config, Caddy rejects the change with "duplicate ID" and nothing is written. To replace a reverse-proxy route in place, use caddy_reverse_proxy with `id`.',
-        ),
-      group: z
-        .string()
-        .min(1)
-        .max(128)
-        .optional()
-        .describe(
-          "Optional route group. Of all routes sharing a group name, only the FIRST that matches a request runs (Caddy's mutually-exclusive grouping, as the Caddyfile's `handle` blocks use).",
-        ),
+      title: "Add route",
+      description:
+        "Add a route with full control over match conditions and handlers. Supports any Caddy handler (reverse_proxy, file_server, static_response, redirect, encode, headers, etc.).",
+      inputSchema: {
+        match: z
+          .array(z.record(z.string(), z.any()))
+          .describe("Array of match objects (e.g., [{ host: ['example.com'], path: ['/api/*'] }])"),
+        handle: z
+          .array(z.record(z.string(), z.any()))
+          .describe("Array of handler objects (e.g., [{ handler: 'file_server', root: '/var/www' }])"),
+        server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
+        terminal: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Stop processing further routes after this one matches"),
+        id: z
+          .string()
+          .regex(NAME_PATTERN)
+          .optional()
+          .describe(
+            'Optional @id for the route, so caddy_remove_route / caddy_config_by_id can address it stably. This tool always APPENDS: if the @id is already in use anywhere in the config, Caddy rejects the change with "duplicate ID" and nothing is written. To replace a reverse-proxy route in place, use caddy_reverse_proxy with `id`.',
+          ),
+        group: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            "Optional route group. Of all routes sharing a group name, only the FIRST that matches a request runs (Caddy's mutually-exclusive grouping, as the Caddyfile's `handle` blocks use).",
+          ),
+        listen: z
+          .array(z.string().min(1))
+          .min(1)
+          .optional()
+          .describe(
+            "Optional listen addresses for the `server` when it does not exist yet (e.g., [':443'], ['100.64.0.5:443'] for the tailnet interface). " +
+              "Used only if the server is missing: creates it with these addresses and this route in one strictly-create PUT. Ignored when the server already exists.",
+          ),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    async ({ match, handle, server: srv, terminal, id, group }) => {
+    async ({ match, handle, server: srv, terminal, id, group, listen }) => {
       // Key order mirrors how Caddy serializes a route ("@id" and group first);
       // absent options are left out rather than written as empty values.
       const route: Record<string, unknown> = {};
@@ -783,22 +859,40 @@ export function registerRouteTools(server: McpServer) {
       Object.assign(route, { match, handle, terminal });
       const res = await appendRoute(srv, route);
       if (isParentMissing(res)) {
+        if (listen) {
+          const created = await createServerWithRoute(srv, listen, route);
+          if (created.ok) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `Server "${srv}" created on ${listen.join(", ")} with the route.`,
+                },
+              ],
+            };
+          }
+          return formatResult(created);
+        }
         return serverNotFoundError(srv, "caddy_add_route");
       }
       return formatResult(res);
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_list_routes",
-    "List all routes on a Caddy HTTP server with a human-readable summary of matchers and handlers, followed by the raw route JSON. " +
-      "Both halves are capped on large servers: the summary at 500 routes, the JSON at 20000 characters (truncated on whole-route boundaries, so it always parses). " +
-      "Each summary line is shortened too -- lists past 5 entries and expressions past 80 characters end in '...(+N more)' / '...(+N chars)', and a line is cut at 400 characters -- so read exact values from the JSON block. " +
-      "When either cap trims output, a note says how many routes were omitted -- read the rest with caddy_config_get at 'apps/http/servers/<server>/routes'.",
     {
-      server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
+      title: "List routes",
+      description:
+        "List all routes on a Caddy HTTP server with a human-readable summary of matchers and handlers, followed by the raw route JSON. " +
+        "Both halves are capped on large servers: the summary at 500 routes, the JSON at 20000 characters (truncated on whole-route boundaries, so it always parses). " +
+        "Each summary line is shortened too -- lists past 5 entries and expressions past 80 characters end in '...(+N more)' / '...(+N chars)', and a line is cut at 400 characters -- so read exact values from the JSON block. " +
+        "When either cap trims output, a note says how many routes were omitted -- read the rest with caddy_config_get at 'apps/http/servers/<server>/routes'.",
+      inputSchema: {
+        server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async ({ server: srv }) => {
       const serverRes = await api.configGet<CaddyServerConfig>(`apps/http/servers/${srv}`);
       // A traversal failure means a segment ABOVE the server name is missing --
@@ -981,37 +1075,42 @@ export function registerRouteTools(server: McpServer) {
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_remove_route",
-    "Remove a route. Target by @id (preferred — stable across reorderings) or by array index on a specific server. Index-based removal reads the route at that index and deletes it with an If-Match precondition, so a concurrent insert or reorder makes the call fail (412, or a 'routes changed' error) instead of removing a different route; prefer @id when possible. " +
-      "Only the @id mode is idempotent: a repeat call cannot remove a different route, it just reports the id as gone. The index mode is NOT — Caddy re-packs the routes array after a removal, so calling with index 2 twice removes TWO DIFFERENT routes. " +
-      "@ids are config-global in Caddy (NOT route-scoped): if `id` resolves to a non-route object (TLS issuer, server, etc.) the call refuses rather than deleting it.",
     {
-      id: z
-        .string()
-        .regex(NAME_PATTERN)
-        .optional()
-        .describe("The @id of the route to remove (preferred — stable even if routes get reordered)"),
-      index: z
-        .number()
-        .int()
-        .nonnegative()
-        .optional()
-        .describe("Zero-based index of the route in the server's routes array (only used if id is not provided)"),
-      server: z
-        .string()
-        .regex(NAME_PATTERN)
-        .optional()
-        .default("srv0")
-        .describe("Caddy server name when using index (default: srv0). Ignored when id is provided."),
-      confirm: z.boolean().optional().default(false).describe("Must be true to actually remove the route (safety)"),
+      title: "Remove route",
+      description:
+        "Remove a route. Target by @id (preferred — stable across reorderings) or by array index on a specific server. Index-based removal reads the route at that index and deletes it with an If-Match precondition, so a concurrent insert or reorder makes the call fail (412, or a 'routes changed' error) instead of removing a different route; prefer @id when possible. " +
+        "Only the @id mode is idempotent: a repeat call cannot remove a different route, it just reports the id as gone. The index mode is NOT — Caddy re-packs the routes array after a removal, so calling with index 2 twice removes TWO DIFFERENT routes. " +
+        "@ids are config-global in Caddy (NOT route-scoped): if `id` resolves to a non-route object (TLS issuer, server, etc.) the call refuses rather than deleting it.",
+      inputSchema: {
+        id: z
+          .string()
+          .regex(NAME_PATTERN)
+          .optional()
+          .describe("The @id of the route to remove (preferred — stable even if routes get reordered)"),
+        index: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe("Zero-based index of the route in the server's routes array (only used if id is not provided)"),
+        server: z
+          .string()
+          .regex(NAME_PATTERN)
+          .optional()
+          .default("srv0")
+          .describe("Caddy server name when using index (default: srv0). Ignored when id is provided."),
+        confirm: z.boolean().optional().default(false).describe("Must be true to actually remove the route (safety)"),
+      },
+      annotations:
+        // idempotentHint is false because the hint covers the TOOL, and hosts gate
+        // on it before they can see which targeting mode a given call carries. The
+        // @id path is idempotent; the index path is not -- Caddy re-packs the
+        // routes array on removal, so a repeated index deletes a different route
+        // each time. The weaker of the two has to win.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    // idempotentHint is false because the hint covers the TOOL, and hosts gate
-    // on it before they can see which targeting mode a given call carries. The
-    // @id path is idempotent; the index path is not -- Caddy re-packs the
-    // routes array on removal, so a repeated index deletes a different route
-    // each time. The weaker of the two has to win.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ id, index, server: srv, confirm }) => {
       const noTarget = {
         isError: true,

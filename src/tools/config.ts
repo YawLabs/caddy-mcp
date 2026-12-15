@@ -440,46 +440,60 @@ function isAtIdentifiedObject(subpath: string): boolean {
 }
 
 export function registerConfigTools(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "caddy_config_get",
-    "Read Caddy config at any JSON path. Returns the full config when path is empty, or a subtree at a specific path (e.g., 'apps/http/servers/srv0/routes').",
-    { path: z.string().optional().default("").describe("Config path (e.g., 'apps/http/servers/srv0')") },
-    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    async ({ path }) => formatResult(await api.configGet(path)),
+    {
+      title: "Get Caddy config",
+      description:
+        "Read Caddy config at any JSON path. Returns the full config when path is empty, or a subtree at a specific path (e.g., 'apps/http/servers/srv0/routes').",
+      inputSchema: { path: z.string().optional().default("").describe("Config path (e.g., 'apps/http/servers/srv0')") },
+      outputSchema: { data: z.unknown() },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ path }) => {
+      const res = await api.configGet(path);
+      if (!res.ok) return formatResult(res);
+      return { ...formatResult(res), structuredContent: { data: res.data === undefined ? null : res.data } };
+    },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_config_set",
-    "Write config at a JSON path. Mode 'overwrite' (default) replaces the value at the path (PATCH) — idempotent, but it replaces the WHOLE subtree there: writing [] to '.../routes' drops every route. Mode 'append' (POST) adds to an array — NOT idempotent: calling twice with the same route duplicates it — but on a non-array key it REPLACES whatever is there, and it cannot create missing parent objects. Mode 'insert' (PUT) inserts at an array index (useful for route ordering), or strictly creates an object key together with any missing parents and fails with 409 if the key already exists — the safe way to create a server or app, including on an instance with no config at all. " +
-      "Any path that addresses the config ROOT ('', '/', 'config', '/config/', a slash-only variant, or any of those followed by a lone '...' segment) addresses the ENTIRE config and requires confirm=true: 'overwrite' and 'append' there REPLACE the whole configuration with `value` — Caddy runs it exactly as caddy_load would — so every app, server and route not in `value` is discarded, and so is the 'admin' block unless `value` carries one. Caddy then re-binds its admin endpoint to the new config's admin.listen, or to its default address (localhost:2019, or $CADDY_ADMIN in Caddy's environment) when it sets none, or to no address at all when it sets admin.disabled; if CADDY_ADMIN_URL points anywhere else, neither this server nor caddy_revert can reach Caddy afterwards. A root write is snapshotted first, so caddy_revert can restore it while Caddy is still reachable; no other path is snapshotted. 'insert' at the root only succeeds after a root caddy_config_delete (Caddy answers 409 on any other instance, including one started with no config), and 'overwrite' is the reverse: after a root caddy_config_delete it answers 404 until 'append', 'insert' or caddy_load re-creates the config. To replace the whole config deliberately, caddy_load does the same thing behind the same gate and also accepts a Caddyfile.",
     {
-      path: z.string().describe("Config path to write to (e.g., 'apps/http/servers/srv0/routes')"),
-      value: z.any().describe("The JSON value to set at the path"),
-      mode: z
-        .enum(["append", "overwrite", "insert"])
-        .optional()
-        .default("overwrite")
-        .describe(
-          "'overwrite' = PATCH (replace existing, default, idempotent; 404 if the key does not exist), 'append' = POST (appends to arrays, NOT idempotent; REPLACES an existing non-array key; cannot create missing parents), 'insert' = PUT (inserts at an array index, or strictly creates an object key and any missing parents; 409 if the key exists)",
-        ),
-      confirm: z
-        .boolean()
-        .optional()
-        .default(false)
-        .describe(
-          "Must be true when `path` addresses the config root ('', '/', 'config', '/config/', slash-only variants, or a lone '...' segment): that write replaces the ENTIRE config (safety). Ignored for every other path.",
-        ),
+      title: "Set Caddy config",
+      description:
+        "Write config at a JSON path. 'overwrite' (PATCH) replaces the whole subtree there; 'append' (POST) appends to arrays but REPLACES a non-array key; 'insert' (PUT) inserts at an array index or strictly creates an object key with any missing parents (409 if it exists). " +
+        "A path addressing the config ROOT ('', '/', 'config', '/config/', slash-only variants, or any of those plus a lone '...' segment) addresses the ENTIRE config and requires confirm=true: 'overwrite' and 'append' there REPLACE the whole configuration with `value` (Caddy runs it exactly as caddy_load would), discarding every app/server/route not in `value` and the 'admin' block unless `value` carries one. Caddy then re-binds its admin endpoint to the new config's admin.listen, or its default (localhost:2019, or $CADDY_ADMIN) when unset, or to no address when admin.disabled is set; if CADDY_ADMIN_URL points elsewhere, neither this server nor caddy_revert can reach Caddy afterwards. A root write is snapshotted first (caddy_revert restores it); no other path is. 'insert' at the root succeeds only after a root caddy_config_delete (409 otherwise), and after a root caddy_config_delete it answers 404 until 'append', 'insert' or caddy_load re-creates the config. To replace the whole config deliberately, use caddy_load (same gate, also accepts a Caddyfile).",
+      inputSchema: {
+        path: z.string().describe("Config path to write to (e.g., 'apps/http/servers/srv0/routes')"),
+        value: z.any().describe("The JSON value to set at the path"),
+        mode: z
+          .enum(["append", "overwrite", "insert"])
+          .optional()
+          .default("overwrite")
+          .describe(
+            "'overwrite' = PATCH (replace existing, default, idempotent; 404 if the key does not exist), 'append' = POST (appends to arrays, NOT idempotent; REPLACES an existing non-array key; cannot create missing parents), 'insert' = PUT (inserts at an array index, or strictly creates an object key and any missing parents; 409 if the key exists)",
+          ),
+        confirm: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            "Must be true when `path` addresses the config root ('', '/', 'config', '/config/', slash-only variants, or a lone '...' segment): that write replaces the ENTIRE config (safety). Ignored for every other path.",
+          ),
+      },
+      annotations:
+        // destructiveHint is TRUE because the hint covers the whole tool and a host
+        // gates on it before it can see the path or the mode: the default mode is a
+        // PATCH that replaces whatever subtree the path names -- a route list, a
+        // server, all of `apps` -- and at the root it replaces the entire config
+        // (below). MCP defines destructiveHint:false as "only additive updates".
+        // Appending to an array or strictly creating a key is additive; the
+        // default mode is not, and neither is 'append' on a non-array key, which
+        // replaces it. idempotentHint stays false for 'append', which is a POST: a
+        // repeated call appends a second copy.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    // destructiveHint is TRUE because the hint covers the whole tool and a host
-    // gates on it before it can see the path or the mode: the default mode is a
-    // PATCH that replaces whatever subtree the path names -- a route list, a
-    // server, all of `apps` -- and at the root it replaces the entire config
-    // (below). MCP defines destructiveHint:false as "only additive updates".
-    // Appending to an array or strictly creating a key is additive; the
-    // default mode is not, and neither is 'append' on a non-array key, which
-    // replaces it. idempotentHint stays false for 'append', which is a POST: a
-    // repeated call appends a second copy.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ path, value, mode, confirm }) => {
       // z.any() accepts an omitted value, which would go out as a bodiless
       // write: Caddy's raw decode error at a leaf, and at the root (with
@@ -514,31 +528,36 @@ export function registerConfigTools(server: McpServer) {
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_config_delete",
-    "Delete config at a JSON path. Removes the config node at the specified path. Deleting a parent node also deletes every descendant -- e.g. deleting 'apps/http/servers/srv0' removes that server and all of its routes. Requires confirm=true. " +
-      "Any path that addresses the config ROOT ('', '/', 'config', '/config/', slash-only variants of those, or any of those followed by a lone '...' segment) addresses the ENTIRE config and unloads it: every app and server goes, and so does the 'admin' block, after which Caddy re-binds its admin endpoint to its default address " +
-      "(localhost:2019, or $CADDY_ADMIN in Caddy's environment). If CADDY_ADMIN_URL points anywhere else, neither this server nor caddy_revert can reach Caddy afterwards. A root delete is snapshotted first, so caddy_revert can " +
-      "restore it while Caddy is still reachable; no other path is snapshotted. To REPLACE the config rather than unload it, use caddy_load.",
     {
-      path: z.string().describe("Config path to delete (e.g., 'apps/http/servers/srv0/routes/0')"),
-      confirm: z
-        .boolean()
-        .optional()
-        .default(false)
-        .describe("Must be true to actually delete the config node (safety)"),
+      title: "Delete Caddy config",
+      description:
+        "Delete config at a JSON path. Removes the config node at the specified path. Deleting a parent node also deletes every descendant -- e.g. deleting 'apps/http/servers/srv0' removes that server and all of its routes. Requires confirm=true. " +
+        "Any path that addresses the config ROOT ('', '/', 'config', '/config/', slash-only variants of those, or any of those followed by a lone '...' segment) addresses the ENTIRE config and unloads it: every app and server goes, and so does the 'admin' block, after which Caddy re-binds its admin endpoint to its default address " +
+        "(localhost:2019, or $CADDY_ADMIN in Caddy's environment). If CADDY_ADMIN_URL points anywhere else, neither this server nor caddy_revert can reach Caddy afterwards. A root delete is snapshotted first, so caddy_revert can " +
+        "restore it while Caddy is still reachable; no other path is snapshotted. To REPLACE the config rather than unload it, use caddy_load.",
+      inputSchema: {
+        path: z.string().describe("Config path to delete (e.g., 'apps/http/servers/srv0/routes/0')"),
+        confirm: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Must be true to actually delete the config node (safety)"),
+      },
+      annotations:
+        // idempotentHint is FALSE because the hint covers the whole tool and cannot see
+        // the path it is called with. This tool's own documented example ends in an
+        // array index -- 'apps/http/servers/srv0/routes/0' -- and Caddy re-packs an
+        // array after a delete, so repeating that call removes a DIFFERENT route each
+        // time. caddy_remove_route carries the same correction for the byte-identical
+        // underlying request; the two must agree. Nothing here is auto-recoverable
+        // either: apart from a root delete (below), only whole-config changes
+        // capture a snapshot -- caddy_load, a caddy_revert apply, and a root
+        // caddy_config_set -- so a spurious repeat cannot be undone with
+        // caddy_revert.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    // idempotentHint is FALSE because the hint covers the whole tool and cannot see
-    // the path it is called with. This tool's own documented example ends in an
-    // array index -- 'apps/http/servers/srv0/routes/0' -- and Caddy re-packs an
-    // array after a delete, so repeating that call removes a DIFFERENT route each
-    // time. caddy_remove_route carries the same correction for the byte-identical
-    // underlying request; the two must agree. Nothing here is auto-recoverable
-    // either: apart from a root delete (below), only whole-config changes
-    // capture a snapshot -- caddy_load, a caddy_revert apply, and a root
-    // caddy_config_set -- so a spurious repeat cannot be undone with
-    // caddy_revert.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ path, confirm }) => {
       // A root path is a different operation wearing the same tool: Caddy deletes
       // the "config" key itself, marshals the result to null and runs it, which
@@ -566,30 +585,35 @@ export function registerConfigTools(server: McpServer) {
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_load",
-    "Replace the entire Caddy configuration atomically. Accepts a JSON config object, or a Caddyfile string with format='caddyfile'. This is the safest way to make large config changes. Runs on CADDY_LOAD_TIMEOUT (55 s by default), like every config change; a load that times out is not retried and may still apply, so re-read the config before loading again. Requires confirm=true: this DISCARDS the entire running config, including servers and routes not present in the supplied config. The prior config is snapshotted first and can be restored with caddy_revert.",
     {
-      config: z
-        .union([z.record(z.string(), z.any()), z.string()])
-        .describe("Full config — JSON object or Caddyfile text string"),
-      format: z
-        .enum(["json", "caddyfile"])
-        .optional()
-        .default("json")
-        .describe("Config format: 'json' (default) or 'caddyfile'"),
-      confirm: z
-        .boolean()
-        .optional()
-        .default(false)
-        .describe("Must be true to replace the running configuration (safety)"),
+      title: "Load Caddy config",
+      description:
+        "Replace the entire Caddy configuration atomically. Accepts a JSON config object, or a Caddyfile string with format='caddyfile'. This is the safest way to make large config changes. Runs on CADDY_LOAD_TIMEOUT (55 s by default), like every config change; a load that times out is not retried and may still apply, so re-read the config before loading again. Requires confirm=true: this DISCARDS the entire running config, including servers and routes not present in the supplied config. The prior config is snapshotted first and can be restored with caddy_revert.",
+      inputSchema: {
+        config: z
+          .union([z.record(z.string(), z.any()), z.string()])
+          .describe("Full config — JSON object or Caddyfile text string"),
+        format: z
+          .enum(["json", "caddyfile"])
+          .optional()
+          .default("json")
+          .describe("Config format: 'json' (default) or 'caddyfile'"),
+        confirm: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Must be true to replace the running configuration (safety)"),
+      },
+      annotations:
+        // idempotentHint is TRUE because loading the same config twice leaves Caddy
+        // in the same state, and the snapshot ring is kept that way too: a repeat
+        // whose prior config deep-equals snapshot [0] pushes nothing
+        // (keepPriorConfig's `dedupe`), so ten identical loads cannot flush the
+        // rollback targets out of the 10-deep ring.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    // idempotentHint is TRUE because loading the same config twice leaves Caddy
-    // in the same state, and the snapshot ring is kept that way too: a repeat
-    // whose prior config deep-equals snapshot [0] pushes nothing
-    // (keepPriorConfig's `dedupe`), so ten identical loads cannot flush the
-    // rollback targets out of the 10-deep ring.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     async ({ config, format, confirm }) => {
       // A Caddyfile is text. An object with format 'caddyfile' would go out as
       // "[object Object]" under text/caddyfile -- or, serialized, as JSON Caddy
@@ -680,29 +704,30 @@ export function registerConfigTools(server: McpServer) {
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_revert",
-    "Manage config snapshots for rollback. Snapshots are auto-captured before caddy_load, and before a caddy_config_delete " +
-      "or caddy_config_set at the config root (any path that addresses the whole config), and before a caddy_config_by_id set or delete whose @id resolves to the root with no subpath (or a lone '...'); no other delete or set is snapshotted. Last 10. " +
-      "By default they live in memory only and are LOST when this server restarts -- set CADDY_MCP_SNAPSHOT_DIR " +
-      "to a writable directory to persist them across restarts (they contain full Caddy configs, so pick the location deliberately). " +
-      "Actions: 'list' shows snapshots with timestamps, 'save' manually captures the current config, 'apply' restores a snapshot (requires confirm=true). " +
-      "A successful 'apply' snapshots the config it replaced too (trigger=caddy_revert), as the new [0]: every older snapshot moves down one index, " +
-      "so the reply names the reverted-to snapshot's new index, 'apply' with index 0 straight afterwards UNDOES the revert, and any other index should be re-read with 'list' first. " +
-      "Every automatic snapshot reads the current config first; when that read fails, the change is refused rather than run unsnapshotted -- " +
-      "except 'apply' itself, which still reverts (the read can fail while Caddy restarts its admin listener, exactly when a rollback is needed) and says the config it replaced went unrecorded.",
     {
-      action: z.enum(["list", "save", "apply"]).describe("Action to perform"),
-      index: z
-        .number()
-        .int()
-        .nonnegative()
-        .optional()
-        .default(0)
-        .describe("Snapshot index for 'apply' (0 = most recent, default)"),
-      confirm: z.boolean().optional().default(false).describe("Must be true to actually apply a snapshot (safety)"),
+      title: "Revert Caddy config",
+      description:
+        "Config snapshot ring (last 10) for rollback. Auto-captured before caddy_load; before caddy_config_delete/caddy_config_set at the config root; " +
+        "and before caddy_config_by_id set/delete resolving to the root with no subpath; nothing else is snapshotted. " +
+        "In memory by default (LOST on server restart) -- set CADDY_MCP_SNAPSHOT_DIR to persist (they hold full configs). " +
+        "Actions: 'list' (timestamps), 'save' (capture now), 'apply' (restore; confirm=true). " +
+        "A successful 'apply' snapshots the replaced config as new [0] (older snapshots shift down one index), so index 0 straight afterwards UNDOES the revert; re-read 'list' before applying any other index. " +
+        "If the pre-change read fails, the change is refused -- except 'apply', which still reverts and reports the replaced config went unrecorded.",
+      inputSchema: {
+        action: z.enum(["list", "save", "apply"]).describe("Action to perform"),
+        index: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .default(0)
+          .describe("Snapshot index for 'apply' (0 = most recent, default)"),
+        confirm: z.boolean().optional().default(false).describe("Must be true to actually apply a snapshot (safety)"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ action, index, confirm }) => {
       if (action === "list") {
         const snaps = listSnapshots();
@@ -845,44 +870,49 @@ export function registerConfigTools(server: McpServer) {
     },
   );
 
-  server.tool(
+  server.registerTool(
     "caddy_config_by_id",
-    "Access config by @id tag. Any config object with an '@id' field can be read, updated, or deleted by its ID instead of needing its full path. This is the recommended way to manage individual routes and config objects. The 'delete' action requires confirm=true. " +
-      "Every 'set' and 'delete' first asks Caddy where `id` resolves, and refuses an id that does not resolve inside the config tree (including an unknown one). If Caddy resolves `id` to the config ROOT -- normally because it is the config's own top-level '@id', string or number -- it names the ENTIRE config: 'set' and 'delete' with no subpath (or a lone '...') then act on the whole configuration exactly as caddy_config_set and caddy_config_delete do at the config root -- 'set' replaces it and 'delete' unloads it, the 'admin' block included, so Caddy's admin endpoint can move and CADDY_ADMIN_URL stop reaching it. Both then require confirm=true, snapshot the prior config first so caddy_revert can restore it, and report where the admin endpoint went. A subpath inside it (e.g. 'apps/http') is an ordinary write. " +
-      "'set' and 'delete' need Caddy 2.8.0 or later: where `id` resolves is read from the ETag header of that answer, which earlier Caddy versions send as a trailer or not at all, and which a proxy in front of Caddy can strip -- without it both are refused and nothing is changed. 'get' works on any version.",
     {
-      id: z
-        .string()
-        // The same name rule caddy_add_route applies to the @id it writes
-        // (routes.ts): dots allowed, so an @id like "api.v2" is reachable here
-        // too, but never an all-dot name, which is a traversal segment.
-        .regex(NAME_PATTERN)
-        .describe("The @id value of the config object (letters, digits, '_', '-', '.'; not all dots)"),
-      action: z.enum(["get", "set", "delete"]).optional().default("get").describe("Action to perform"),
-      value: z.any().optional().describe("New value (required for 'set' action)"),
-      subpath: z.string().optional().default("").describe("Optional sub-path within the identified object"),
-      mode: z
-        .enum(["append", "overwrite", "insert"])
-        .optional()
-        .default("overwrite")
-        .describe(
-          "For 'set' action: 'overwrite' = PATCH (replace the identified object, or the value at subpath; default). 'append' = POST and 'insert' = PUT behave as in caddy_config_set at the resolved path: with a subpath into an array, POST appends and PUT inserts at the index; PUT also strictly creates an object key (409 if it exists). With NO subpath: for an array element (a route) neither replaces it — POST adds the value as a new element at the end of that array, PUT inserts it just before the identified one, and both are rejected with 'duplicate ID' if the value carries the same @id; for an object held under a key (a server) POST REPLACES it wholesale and PUT fails with 409. Use 'overwrite' to replace in place.",
-        ),
-      confirm: z
-        .boolean()
-        .optional()
-        .default(false)
-        .describe(
-          "Must be true to actually delete, and to 'set' when Caddy resolves `id` to the config root (that replaces the ENTIRE config). Ignored for every other 'set'.",
-        ),
+      title: "Caddy config by @id",
+      description:
+        "Read, set, or delete the config object tagged with an '@id'. Preferred way to manage individual routes/objects. 'delete' requires confirm=true. " +
+        "'set'/'delete' first resolve where `id` points and refuse an id outside the config tree. If Caddy resolves `id` to the config ROOT (e.g. the config's own top-level '@id', string or number), it names the ENTIRE config: 'set'/'delete' with no subpath (or a lone '...') act as the root forms of caddy_config_set/caddy_config_delete, gated by confirm=true, snapshotted for caddy_revert, and moving the admin endpoint (CADDY_ADMIN_URL) as those do. A subpath is an ordinary write. " +
+        "'set'/'delete' need Caddy 2.8.0+ (resolve reads the ETag); 'get' works on any version. Writes prime the ETag of their own path and send If-Match when available.",
+      inputSchema: {
+        id: z
+          .string()
+          // The same name rule caddy_add_route applies to the @id it writes
+          // (routes.ts): dots allowed, so an @id like "api.v2" is reachable here
+          // too, but never an all-dot name, which is a traversal segment.
+          .regex(NAME_PATTERN)
+          .describe("The @id value of the config object (letters, digits, '_', '-', '.'; not all dots)"),
+        action: z.enum(["get", "set", "delete"]).optional().default("get").describe("Action to perform"),
+        value: z.any().optional().describe("New value (required for 'set' action)"),
+        subpath: z.string().optional().default("").describe("Optional sub-path within the identified object"),
+        mode: z
+          .enum(["append", "overwrite", "insert"])
+          .optional()
+          .default("overwrite")
+          .describe(
+            "For 'set' action: 'overwrite' = PATCH (replace the identified object, or the value at subpath; default). 'append' = POST and 'insert' = PUT behave as in caddy_config_set at the resolved path: with a subpath into an array, POST appends and PUT inserts at the index; PUT also strictly creates an object key (409 if it exists). With NO subpath: for an array element (a route) neither replaces it — POST adds the value as a new element at the end of that array, PUT inserts it just before the identified one, and both are rejected with 'duplicate ID' if the value carries the same @id; for an object held under a key (a server) POST REPLACES it wholesale and PUT fails with 409. Use 'overwrite' to replace in place.",
+          ),
+        confirm: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            "Must be true to actually delete, and to 'set' when Caddy resolves `id` to the config root (that replaces the ENTIRE config). Ignored for every other 'set'.",
+          ),
+      },
+      annotations:
+        // destructiveHint is keyed to the worst thing this tool can do, not the
+        // default action: action='delete' removes the identified object and every
+        // descendant, exactly like caddy_config_delete. Hosts gate on the hint
+        // before they can see which action the call carries.
+        // idempotentHint stays false for the same reason -- action='set' with
+        // mode='append' is a POST, so a repeated call appends a second copy.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    // destructiveHint is keyed to the worst thing this tool can do, not the
-    // default action: action='delete' removes the identified object and every
-    // descendant, exactly like caddy_config_delete. Hosts gate on the hint
-    // before they can see which action the call carries.
-    // idempotentHint stays false for the same reason -- action='set' with
-    // mode='append' is a POST, so a repeated call appends a second copy.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     async ({ id, action, value, subpath, mode, confirm }) => {
       if (action === "get") {
         return formatResult(await api.configByIdGet(id, subpath));
@@ -967,6 +997,18 @@ export function registerConfigTools(server: McpServer) {
             : rootWriteRefusal(target, "pass a subpath inside it instead (e.g. subpath 'apps/http')");
         }
         return rootConfigDelete("caddy_config_by_id");
+      }
+      if (action === "set" || action === "delete") {
+        // Prime the ETag cache under the EXACT path this write will use, so the
+        // write carries If-Match (optimistic concurrency). The resolve probe
+        // above read /id/<id>/@id, whose ETag Caddy keys to that probe path and
+        // hashes the expanded ".../@id" path -- never what the write hashes --
+        // so without this read the recommended id-based edit path went out with
+        // NO If-Match at all, silently overwriting a concurrent change. A GET
+        // of the write path returns the ETag of exactly the config this write
+        // replaces. A GET that fails (the target may not exist yet for a
+        // strict-create PUT) caches nothing and the write proceeds as before.
+        await api.configByIdGet(id, subpath);
       }
       if (action === "set") {
         const method = mode === "append" ? "POST" : mode === "insert" ? "PUT" : "PATCH";

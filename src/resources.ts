@@ -1,4 +1,4 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { type McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ApiResponse } from "./api.js";
 import * as api from "./api.js";
 import { errorMessage } from "./format.js";
@@ -113,6 +113,84 @@ export function registerResources(server: McpServer) {
             uri: "caddy://servers",
             mimeType: asJson ? "application/json" : "text/plain",
             text: asJson ? JSON.stringify((res.ok ? res.data : undefined) ?? {}, null, 2) : errorText(res),
+          },
+        ],
+      };
+    },
+  );
+
+  // ── Resource templates ────────────────────────────────────────────────
+  // Static URIs above cover the whole config / all servers. These templates
+  // let an agent pull one config subtree or one server's routes without a
+  // tool call.
+  //
+  // The SDK matches the template against `new URL(uri).toString()`, whose
+  // dot-segment normalization collapses a '..' BEFORE any handler runs (so a
+  // traversal spelling cannot reach here as one). The variables `UriTemplate.match`
+  // returns are still percent-encoded, so they are decoded here -- once -- before
+  // api.configGet re-encodes each segment for the admin request; without that a
+  // key with a space ("a b" -> "a%20b" -> "a%2520b") could never be addressed.
+  // A malformed escape is kept verbatim (api.configGet then encodes the '%').
+  const decodeVar = (v: unknown): string => {
+    const raw = Array.isArray(v) ? v.join("/") : String(v ?? "");
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  };
+
+  server.registerResource(
+    "caddy-config-path",
+    new ResourceTemplate("caddy://config/{+path}", {
+      list: undefined,
+      complete: { path: () => ["apps/http/servers", "apps/tls", "apps/pki", "admin", "logging"] },
+    }),
+    {
+      description:
+        "Current Caddy JSON config at a path (same path syntax as caddy_config_get, e.g. caddy://config/apps/http/servers). " +
+        "Read-only; segments are percent-encoded in the URI, and a path with an empty segment is refused as the tool refuses it.",
+      mimeType: "application/json",
+    },
+    async (uri, { path }) => {
+      const res = await api.configGet(decodeVar(path));
+      return {
+        contents: [
+          {
+            uri: uri.toString(),
+            mimeType: res.ok ? "application/json" : "text/plain",
+            text: res.ok ? JSON.stringify(res.data === undefined ? null : res.data, null, 2) : errorText(res),
+          },
+        ],
+      };
+    },
+  );
+
+  server.registerResource(
+    "caddy-server-routes",
+    new ResourceTemplate("caddy://servers/{name}/routes", {
+      list: undefined,
+      complete: { name: () => [] },
+    }),
+    {
+      description:
+        "Raw routes array of one configured HTTP server (the object at apps/http/servers/<name>/routes), or [] when the server exists with no routes. " +
+        "An unknown server name is an error. Use caddy_list_routes for a human summary of the same routes.",
+      mimeType: "application/json",
+    },
+    async (uri, { name }) => {
+      const res = await api.configGet(`apps/http/servers/${decodeVar(name)}/routes`);
+      // Only a 2xx is "that server's routes": a server with no `routes` key
+      // reads as 200 null/empty body -> []. A traversal failure means some
+      // segment on the way does not exist -- for a misspelled last segment,
+      // Caddy answers "invalid traversal path at: .../routes" -- so it is
+      // surfaced as the error it is rather than read as "no routes".
+      return {
+        contents: [
+          {
+            uri: uri.toString(),
+            mimeType: res.ok ? "application/json" : "text/plain",
+            text: res.ok ? JSON.stringify(res.data ?? [], null, 2) : errorText(res),
           },
         ],
       };

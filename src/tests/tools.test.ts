@@ -27,15 +27,15 @@ afterAll(() => {
 describe("caddy-mcp tools", () => {
   /**
    * Every tool registration, in order, from ONE pass over the register
-   * functions: [name, description] per `server.tool` call. Resources go to a
+   * functions: [name, description] per `registerTool` call. Resources go to a
    * no-op on both the legacy `resource` and the `registerResource` API, so the
    * count below cannot pick them up whichever one src/resources.ts uses.
    */
   async function registeredTools(): Promise<Array<[name: string, description: unknown]>> {
     const registered: Array<[string, unknown]> = [];
     const mockServer = {
-      tool: vi.fn((...args: any[]) => {
-        registered.push([args[0], args[1]]);
+      registerTool: vi.fn((name: string, cfg: any) => {
+        registered.push([name, cfg.description]);
       }),
       resource: vi.fn(),
       registerResource: vi.fn(),
@@ -105,7 +105,7 @@ describe("caddy-mcp tools", () => {
     // one recorder serves whichever API src/resources.ts registers through.
     const recordResource = vi.fn((...args: any[]) => resourceDescriptions.set(args[1], args[2]?.description));
     const mockServer = {
-      tool: vi.fn((...args: any[]) => toolDescriptions.set(args[0], args[1])),
+      registerTool: vi.fn((name: string, cfg: any) => toolDescriptions.set(name, cfg.description)),
       resource: recordResource,
       registerResource: recordResource,
     };
@@ -132,7 +132,9 @@ describe("caddy-mcp tools", () => {
     async function getRegistrations() {
       const calls: any[][] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerConfigTools } = await import("../tools/config.js");
@@ -345,14 +347,19 @@ describe("caddy-mcp tools", () => {
     });
   });
 
-  it("registers 4 resources", async () => {
-    const resources: string[] = [];
-    // Either registration API: both take the resource name first.
+  it("registers 4 static resources plus 2 resource templates", async () => {
+    const staticResources: string[] = [];
+    const templates: string[] = [];
+    // Either registration API: both take the resource name first. The second arg
+    // is a string URI for a static resource and a ResourceTemplate (an object) for
+    // a template (its uriTemplate holds the "{+path}" / "{name}" variables).
     const recordResource = vi.fn((...args: any[]) => {
-      resources.push(args[0]);
+      const uri = args[1];
+      if (typeof uri === "string") staticResources.push(args[0]);
+      else templates.push(uri.uriTemplate.toString());
     });
     const mockServer = {
-      tool: vi.fn(),
+      registerTool: vi.fn(),
       resource: recordResource,
       registerResource: recordResource,
     };
@@ -360,14 +367,17 @@ describe("caddy-mcp tools", () => {
     const { registerResources } = await import("../resources.js");
     registerResources(mockServer as any);
 
-    expect(resources.length).toBe(4);
+    expect(staticResources.length).toBe(4);
+    expect(templates.sort()).toEqual(["caddy://config/{+path}", "caddy://servers/{name}/routes"]);
   });
 
   describe("adapter validation", () => {
     async function getAdaptSchema() {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerAdaptTools } = await import("../tools/adapt.js");
@@ -412,7 +422,9 @@ describe("caddy-mcp tools", () => {
     async function getConfigByIdSchema() {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerConfigTools } = await import("../tools/config.js");
@@ -437,7 +449,9 @@ describe("caddy-mcp tools", () => {
     async function getReverseProxySchema() {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerRouteTools } = await import("../tools/routes.js");
@@ -456,7 +470,7 @@ describe("caddy-mcp tools", () => {
       // A reverse_proxy with no upstreams (or a "" upstream) is a route that
       // 502s every request. The schema is the only guard against an empty
       // list; the handler still refuses entries that clean to an empty dial
-      // ("", "http://") -- see handlers.test.ts.
+      // ("", "http://") -- see handlers-routes.test.ts.
       expect(() => schema.to.parse([])).toThrow();
       expect(() => schema.to.parse([""])).toThrow();
       expect(() => schema.to.parse(["localhost:3000", ""])).toThrow();
@@ -467,7 +481,9 @@ describe("caddy-mcp tools", () => {
     async function getAnnotations(toolName: string) {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerConfigTools } = await import("../tools/config.js");
@@ -544,7 +560,12 @@ describe("caddy-mcp tools", () => {
       // set_email / set_acme_ca / set_acme_profile overwrite an existing value
       // and the fallback rewrites apps/tls whole: not "only additive updates".
       const calls: any[] = [];
-      const mockServer = { tool: vi.fn((...args: any[]) => calls.push(args)), resource: vi.fn() };
+      const mockServer = {
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
+        resource: vi.fn(),
+      };
       const { registerTlsTools } = await import("../tools/tls.js");
       registerTlsTools(mockServer as any);
       const call = calls.find((c) => c[0] === "caddy_tls");
@@ -559,7 +580,12 @@ describe("caddy-mcp tools", () => {
       // It reads only apps/http/servers (deliberately), so a custom
       // http_port / https_port can mislabel a server; the description says so.
       const calls: any[] = [];
-      const mockServer = { tool: vi.fn((...args: any[]) => calls.push(args)), resource: vi.fn() };
+      const mockServer = {
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
+        resource: vi.fn(),
+      };
       const { registerOperationalTools } = await import("../tools/operational.js");
       registerOperationalTools(mockServer as any);
       const desc: string = calls.find((c) => c[0] === "caddy_list_servers")?.[1];
@@ -572,7 +598,9 @@ describe("caddy-mcp tools", () => {
     it("defaults to overwrite (PATCH), not append", async () => {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerConfigTools } = await import("../tools/config.js");
@@ -587,7 +615,9 @@ describe("caddy-mcp tools", () => {
       // refused on a root path -- never silently waved through.
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerConfigTools } = await import("../tools/config.js");
@@ -607,7 +637,9 @@ describe("caddy-mcp tools", () => {
     async function getListRoutesHandler() {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerRouteTools } = await import("../tools/routes.js");
@@ -730,7 +762,9 @@ describe("caddy-mcp tools", () => {
     async function getTlsHandler() {
       const calls: any[] = [];
       const mockServer = {
-        tool: vi.fn((...args: any[]) => calls.push(args)),
+        registerTool: vi.fn((name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        ),
         resource: vi.fn(),
       };
       const { registerTlsTools } = await import("../tools/tls.js");

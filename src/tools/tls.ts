@@ -89,6 +89,27 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/**
+ * Structural JSON equality, insensitive to object key order: the same check as
+ * routes.ts's sameJson (not exported from there) and the same reason -- Caddy's
+ * JSON encoder need not preserve the key order a caller wrote, so "is this the
+ * policy this tool already added" compares structure, not text.
+ */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => sameJson(v, b[i]));
+  }
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every(
+    (k) => Object.hasOwn(b, k) && sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+  );
+}
+
 /** Deep clone via JSON round-trip — apps/tls is plain JSON config so this is safe. */
 function deepClone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
@@ -366,42 +387,59 @@ function missingArgError(text: string) {
 }
 
 export function registerTlsTools(server: McpServer) {
-  server.tool(
+  server.registerTool(
     "caddy_tls",
-    "Get or configure TLS/HTTPS settings. Actions: 'status' shows current TLS config, 'set_email' sets the ACME email, " +
-      "'set_acme_ca' sets the ACME CA URL, 'set_acme_profile' sets the ACME profile (Caddy 2.10+), " +
-      "'ech_status' reads the Encrypted ClientHello config at apps/tls/encrypted_client_hello (Caddy 2.10+, read-only here). " +
-      "Works on both fresh and existing Caddy instances, including one with no config at all: the set_* actions " +
-      "create apps/tls, and any missing parents, when it is not set. Writes target policies[0].issuers[0] only. When that " +
-      "issuer already carries the field, it is overwritten in place, whatever the issuer's module; when it does not, the " +
-      "field is merged in only if that issuer's module is 'acme', and refused otherwise. On a multi-policy TLS config, or " +
-      "one whose first issuer is 'internal' (Caddy's local CA), edit the intended issuer with caddy_config_set instead.",
     {
-      action: z
-        .enum(["status", "set_email", "set_acme_ca", "set_acme_profile", "ech_status"])
-        .describe("Action to perform"),
-      email: z.string().optional().describe("ACME email address (for 'set_email' action)"),
-      ca: z.string().optional().describe("ACME CA URL (for 'set_acme_ca' action)"),
-      profile: z
-        .string()
-        .optional()
-        .describe(
-          "ACME profile name (for 'set_acme_profile'). Requires Caddy 2.10+ and a CA that offers profiles; " +
-            "Let's Encrypt uses 'shortlived' for 6-day certificates. Valid names are defined by the CA, not by Caddy. " +
-            "EXPERIMENTAL upstream (the ACME profiles spec is still a draft; Caddy marks the field 'subject to change' and may rename or drop it). " +
-            "Caddy accepts any name on load, so a success here does not mean the CA offers it: if this issuer's CA does not advertise the name, " +
-            "every order from this issuer fails at issuance time, reported only in Caddy's own logs. Caddy then either falls through to the next " +
-            "issuer in the policy, which issues WITHOUT the profile, or -- when this is the policy's only issuer, which is the shape this tool " +
-            "creates -- keeps retrying and issues no certificate at all.",
-        ),
+      title: "TLS settings",
+      description:
+        "Get or configure TLS/HTTPS settings. Actions: 'status' shows current TLS config, 'set_email' sets the ACME email, " +
+        "'set_acme_ca' sets the ACME CA URL, 'set_acme_profile' sets the ACME profile (Caddy 2.10+), " +
+        "'ech_status' reads the Encrypted ClientHello config at apps/tls/encrypted_client_hello (Caddy 2.10+, read-only here), " +
+        "'add_tailscale_policy' adds an automation policy that issues `subjects` (e.g. ['node.tailnet.ts.net']) through Caddy's " +
+        "built-in Tailscale certificate manager (get_certificate via: 'tailscale', Caddy 2.11+) instead of ACME. " +
+        "Works on both fresh and existing Caddy instances, including one with no config at all: the set_* actions and " +
+        "add_tailscale_policy create apps/tls, and any missing parents, when it is not set. add_tailscale_policy is a no-op " +
+        "when the exact policy is already present and refuses subjects another policy already claims (Caddy rejects a host " +
+        "in two policies). The set_* actions write policies[0].issuers[0] only. When that " +
+        "issuer already carries the field, it is overwritten in place, whatever the issuer's module; when it does not, the " +
+        "field is merged in only if that issuer's module is 'acme', and refused otherwise. On a multi-policy TLS config, or " +
+        "one whose first issuer is 'internal' (Caddy's local CA), edit the intended issuer with caddy_config_set instead.",
+      inputSchema: {
+        action: z
+          .enum(["status", "set_email", "set_acme_ca", "set_acme_profile", "ech_status", "add_tailscale_policy"])
+          .describe("Action to perform"),
+        email: z.string().optional().describe("ACME email address (for 'set_email' action)"),
+        ca: z.string().optional().describe("ACME CA URL (for 'set_acme_ca' action)"),
+        subjects: z
+          .array(z.string().min(1))
+          .min(1)
+          .optional()
+          .describe(
+            "Tailscale MagicDNS names for 'add_tailscale_policy' (e.g., ['node.tailnet.ts.net', '*.tailnet.ts.net']). " +
+              "Requires Caddy 2.11+ with the built-in Tailscale cert manager, tailnet HTTPS enabled, and Caddy running as root or with TS_PERMIT_CERT_UID.",
+          ),
+        profile: z
+          .string()
+          .optional()
+          .describe(
+            "ACME profile name (for 'set_acme_profile'). Requires Caddy 2.10+ and a CA that offers profiles; " +
+              "Let's Encrypt uses 'shortlived' for 6-day certificates. Valid names are defined by the CA, not by Caddy. " +
+              "EXPERIMENTAL upstream (the ACME profiles spec is still a draft; Caddy marks the field 'subject to change' and may rename or drop it). " +
+              "Caddy accepts any name on load, so a success here does not mean the CA offers it: if this issuer's CA does not advertise the name, " +
+              "every order from this issuer fails at issuance time, reported only in Caddy's own logs. Caddy then either falls through to the next " +
+              "issuer in the policy, which issues WITHOUT the profile, or -- when this is the policy's only issuer, which is the shape this tool " +
+              "creates -- keeps retrying and issues no certificate at all.",
+          ),
+      },
+      annotations:
+        // destructiveHint is TRUE for the same reason as caddy_config_set's: a host
+        // gates on the hint before it sees the action, so the worst case decides.
+        // set_email / set_acme_ca / set_acme_profile OVERWRITE an existing value,
+        // and the fallback writes the whole of apps/tls back -- not the "only
+        // additive updates" destructiveHint:false promises.
+        { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
-    // destructiveHint is TRUE for the same reason as caddy_config_set's: a host
-    // gates on the hint before it sees the action, so the worst case decides.
-    // set_email / set_acme_ca / set_acme_profile OVERWRITE an existing value,
-    // and the fallback writes the whole of apps/tls back -- not the "only
-    // additive updates" destructiveHint:false promises.
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-    async ({ action, email, ca, profile }) => {
+    async ({ action, email, ca, profile, subjects }) => {
       if (action === "status") {
         const tlsRes = await api.configGet("apps/tls");
         // An instance with no explicit TLS config is an ordinary state, not a failure,
@@ -477,6 +515,114 @@ export function registerTlsTools(server: McpServer) {
       if (action === "set_acme_profile") {
         if (!profile) return missingArgError("profile is required for set_acme_profile action");
         return setIssuerField("profile", profile, "ACME profile");
+      }
+      if (action === "add_tailscale_policy") {
+        if (!subjects || subjects.length === 0) {
+          return missingArgError("subjects is required for add_tailscale_policy action");
+        }
+        const nonTailnet = subjects.filter((s) => !s.toLowerCase().endsWith(".ts.net"));
+        if (nonTailnet.length > 0) {
+          return missingArgError(
+            `add_tailscale_policy only accepts *.ts.net names; got ${JSON.stringify(nonTailnet)}. ` +
+              `Caddy's Tailscale cert manager only serves ts.net names.`,
+          );
+        }
+        // Caddy's own shape for a tailnet-host policy (autohttps.go createAutomationPolicies,
+        // v2.11.4): subjects scoped, ManagersRaw carrying a get_certificate module
+        // whose inline key is "via" (automation.go: ManagersRaw `inline_key=via`).
+        const policy = { subjects, get_certificate: [{ via: "tailscale" }] };
+        const existing = await api.configGet<{ automation?: { policies?: unknown[] } }>("apps/tls");
+        const absent = isAbsentOnGet(existing);
+        if (absent) {
+          return formatResult(await api.configPut("apps/tls", { automation: { policies: [policy] } }));
+        }
+        // A failed GET that is not "not set" (a 5xx, a 404 from a proxy, auth) is a
+        // read failure, not a missing config: surface it as the error it is rather
+        // than echoing the response body as if it were the tool's answer.
+        if (!existing.ok) return formatResult(existing);
+        if (!isPlainObject(existing.data)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  `Error: GET apps/tls returned a ${existing.data === null ? "null" : Array.isArray(existing.data) ? "JSON array" : typeof existing.data} ` +
+                  `value, not a TLS app object, so nothing was written. Use caddy_config_get at 'apps/tls' to inspect it and ` +
+                  `caddy_config_set to replace it explicitly.`,
+              },
+            ],
+          };
+        }
+        const automation = existing.data.automation;
+        // Caddy's TLS.Validate (v2.11.4) refuses a host named in two automation
+        // policies ("cannot apply more than one automation policy to host"), so
+        // appending a second policy for the same subjects would always fail the
+        // load. A repeat of THIS tool's own policy is a no-op (idempotentHint);
+        // subjects already claimed by some other policy are refused up front.
+        const existingPolicies =
+          isPlainObject(automation) && Array.isArray((automation as { policies?: unknown }).policies)
+            ? (automation as { policies: unknown[] }).policies
+            : [];
+        // Subject lists are compared as case-insensitive SETS: Caddy lowercases
+        // (punycode) subjects in Provision (automation.go:182) and order does not
+        // matter to it, so the same policy written ["b","a"] must still count as
+        // "already present" against ["a","b"].
+        const subjectSet = (v: unknown): string[] | undefined =>
+          Array.isArray(v) && v.every((s) => typeof s === "string")
+            ? [...new Set(v.map((s) => (s as string).toLowerCase()))].sort()
+            : undefined;
+        const withoutSubjects = (o: Record<string, unknown>): Record<string, unknown> => {
+          const { subjects: _subjects, ...rest } = o;
+          return rest;
+        };
+        const wantedSubjects = subjectSet(subjects) ?? [];
+        const wantedRest = withoutSubjects(policy);
+        const samePolicy = (p: unknown): boolean => {
+          if (!isPlainObject(p)) return false;
+          const pSubs = subjectSet(p.subjects);
+          if (!pSubs || pSubs.length !== wantedSubjects.length) return false;
+          if (!pSubs.every((s, i) => s === wantedSubjects[i])) return false;
+          // The rest of the policy (get_certificate etc.) must also match exactly.
+          return sameJson(withoutSubjects(p), wantedRest);
+        };
+        const ourIndex = existingPolicies.findIndex(samePolicy);
+        if (ourIndex !== -1) {
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `Tailscale policy for ${JSON.stringify(subjects)} is already in apps/tls.automation.policies[${ourIndex}]; nothing changed.`,
+              },
+            ],
+          };
+        }
+        const claimed: string[] = [];
+        for (const p of existingPolicies) {
+          const subs = isPlainObject(p) && Array.isArray(p.subjects) ? p.subjects : [];
+          for (const s of subs) {
+            if (typeof s === "string" && subjects.some((sub) => sub.toLowerCase() === s.toLowerCase())) claimed.push(s);
+          }
+        }
+        if (claimed.length > 0) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  `Error: ${JSON.stringify(claimed)} ${claimed.length === 1 ? "is" : "are"} already in another automation policy under ` +
+                  `apps/tls.automation.policies. Caddy refuses a host in more than one policy ("cannot apply more than one ` +
+                  `automation policy to host"), so nothing was written. Run caddy_tls status to see the existing policies and ` +
+                  `edit the intended one with caddy_config_set (path 'apps/tls/automation/policies').`,
+              },
+            ],
+          };
+        }
+        const merged = isPlainObject(automation)
+          ? { ...existing.data, automation: { ...automation, policies: [...existingPolicies, policy] } }
+          : { ...existing.data, automation: { policies: [policy] } };
+        return formatResult(await api.configPatch("apps/tls", merged));
       }
       // Unreachable, and deliberately not live error handling: zod rejects any value
       // outside the enum before this handler runs, and every member is handled above.

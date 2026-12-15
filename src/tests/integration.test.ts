@@ -640,14 +640,18 @@ describe.skipIf(!RUN)("integration: live Caddy admin API", () => {
 
     /**
      * Register a tool module against a stand-in server and return one tool's
-     * handler (argument 5 of server.tool), the same way tools.test.ts does.
+     * handler (argument 3 of registerTool), the same way tools.test.ts does.
      *
      * Calling the handler directly bypasses zod, so every argument has to be
      * passed explicitly -- schema defaults like server="srv0" do not apply.
      */
     function getHandler(register: (server: any) => void, name: string) {
       const calls: any[][] = [];
-      register({ tool: (...args: any[]) => calls.push(args), resource: () => {} });
+      register({
+        registerTool: (name: string, cfg: any, handler: any) =>
+          calls.push([name, cfg.description, cfg.inputSchema, cfg.annotations, handler]),
+        resource: () => {},
+      });
       const handler = calls.find((c) => c[0] === name)?.[4];
       if (typeof handler !== "function") throw new Error(`tool ${name} was not registered`);
       return handler as (args: Record<string, unknown>) => Promise<ToolResult>;

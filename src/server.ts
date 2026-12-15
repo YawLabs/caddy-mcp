@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { registerPrompts } from "./prompts.js";
 import { registerResources } from "./resources.js";
 import { registerAdaptTools } from "./tools/adapt.js";
 import { registerConfigTools } from "./tools/config.js";
@@ -22,14 +23,27 @@ function resolveVersion(): string {
 }
 export const version = resolveVersion();
 
+/**
+ * Server-level instructions returned in the MCP handshake. A host surfaces
+ * these once per session instead of charging every tool description for the
+ * same ground rules.
+ */
+export const SERVER_INSTRUCTIONS =
+  "Manage Caddy through its admin API. Config paths address the Caddy JSON config tree ('' is the root). " +
+  "Destructive actions (caddy_load, caddy_config_delete, caddy_config_by_id delete, caddy_remove_route, root writes, " +
+  "caddy_revert apply, caddy_stop) require confirm=true. caddy_config_by_id and the route tools read through the same " +
+  "path they write, so a write after one of those reads carries If-Match; a 412 means the config changed -- re-read and " +
+  "retry. Whole-config changes snapshot the prior config (last 10) for caddy_revert.";
+
 export function createCaddyServer(): McpServer {
-  const server = new McpServer({ name: "caddy-mcp", version });
+  const server = new McpServer({ name: "caddy-mcp", version }, { instructions: SERVER_INSTRUCTIONS });
   registerConfigTools(server);
   registerRouteTools(server);
   registerAdaptTools(server);
   registerTlsTools(server);
   registerOperationalTools(server);
   registerResources(server);
+  registerPrompts(server);
   return server;
 }
 

@@ -12,6 +12,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hands it to `mcp-publisher login github` in the `MCP_GITHUB_TOKEN` environment
   variable instead of `-token`, on the first login and on every retry refresh.
 
+### Added
+- **Tailscale-aware Caddy support.** `caddy_tls` gains `add_tailscale_policy`
+  (`subjects`: `*.ts.net` names -> `{ subjects, get_certificate: [{ via: "tailscale" }] }`
+  in `apps/tls.automation.policies`; a repeat of the identical policy is a no-op,
+  subjects already claimed by another policy are refused). `caddy_status` /
+  `caddy_list_servers` append the Tailscale certificate-manager note (not ACME) to
+  every TLS-on label of a server with a `*.ts.net` host (and to the
+  `structuredContent` `tls` string), note tailnet-interface listeners, and warn
+  when a tailnet-facing route's `private_ranges` guard omits `100.64.0.0/10`
+  (caddyserver/caddy#5133); the warning names the 0-based route index.
+- **`listen` on `caddy_reverse_proxy` / `caddy_add_route`.** When the server does
+  not exist, the tool creates it with those listen addresses and the route in one
+  strictly-create PUT (never overwrites an existing server).
+- **MCP modernization.** Server `instructions` in the handshake; `title` on all
+  18 tools; `outputSchema` + `structuredContent` on `caddy_config_get`,
+  `caddy_status`, `caddy_list_servers`, `caddy_upstreams`; two resource templates
+  (`caddy://config/{+path}`, `caddy://servers/{name}/routes`); three workflow
+  prompts (`add_reverse_proxy`, `enable_https`, `rollback_config`).
+- All 18 tools migrated from deprecated `server.tool(...)` to `registerTool`.
+
+### Fixed
+- **`caddy_config_by_id` set/delete now carry `If-Match`.** The resolve probe's
+  ETag never matched the write path's cache key, so the id-based set/delete went
+  out unguarded and could silently overwrite a concurrent change. The handler now
+  GETs the exact write path first to prime the ETag cache; a wire-level test
+  asserts the `DELETE /id/<id>` carries `If-Match`.
+- **`caddy_metrics` `max_lines` is capped at 10000** (was unbounded).
+- `caddy_pki` description notes that reading the default CA provisions it.
+
+### Changed
+- Five tool descriptions trimmed (about 2.3k fewer description characters; the
+  `tools/list` payload as a whole grew slightly because every tool now carries a
+  `title` and the structured-output tools an `outputSchema`).
+- `handlers.test.ts` split into `handlers-{config,routes,tls,operational,io}.test.ts`; new
+  `improvements.test.ts` covers the Tailscale/cap additions, and the `server.test.ts`
+  wire-level test covers the ETag fix.
+
 ## [2.7.0] — 2026-12-08
 
 ### Fixed
