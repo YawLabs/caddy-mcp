@@ -48,6 +48,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `handlers.test.ts` split into `handlers-{config,routes,tls,operational,io}.test.ts`; new
   `improvements.test.ts` covers the Tailscale/cap additions, and the `server.test.ts`
   wire-level test covers the ETag fix.
+- **The oam floor is now 0.24.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. It was re-verified on oam 0.24.0 through the launcher on the built
+  server against a throwaway Caddy v2.11.4:
+  - MCP initialize, `tools/list` (18 tools) and `tools/call` (`caddy_load`,
+    `caddy_list_servers`, `caddy_status`) from a Node host on auto, under
+    `CADDY_MCP_RUNTIME=oam` and under `CADDY_MCP_SANDBOX=1`.
+  - The same from an oam host, both in-process and through the sandboxed pipe
+    handoff.
+  - The sandbox with a snapshot directory: `caddy_revert` save, list and apply,
+    including rehydration in a second process.
+  - The port-scoped, bare, omitted and repeated `--allow-net` grants (an IPv6
+    grant matches only bracketed), the repeated `--allow-env` grants, the
+    filesystem containment and child-process denial, and the `--permission`
+    placement.
+  - `oam check .`, and the compiled binary (74.47 MB), including a handshake
+    through it.
+  - The live-Caddy integration suite (40 tests).
+
+  0.23.1 is now below the floor and passed over. Nothing else in the launcher or
+  the server changed: the oam behaviour notes in `src/api.ts` and the launcher
+  were re-measured on 0.24.0 and hold (a fetch timeout is still a `TimeoutError`
+  with Node's wording, oam's `node:http` still ignores a request's `signal`, oam
+  still sets no undici dispatcher symbol, and 0.24.0's oam_pkg landing and
+  oam_engine facade refactor do not touch fetch's pool). The CLAUDE.md startup
+  table was not re-measured.
 
 ## [2.7.0] — 2026-12-08
 
