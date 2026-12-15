@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-14
+
 ### Security
 - **The MCP Registry token no longer shows in the process list.** `release.sh`
   hands it to `mcp-publisher login github` in the `MCP_GITHUB_TOKEN` environment
@@ -2084,7 +2086,8 @@ First stable release. API surface is now frozen under semver.
 - stdio transport, MCP tool annotations (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`).
 
-[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.7.0...HEAD
+[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.0...HEAD
+[2.8.0]: https://github.com/YawLabs/caddy-mcp/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.5...v2.7.0
 [2.6.5]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.4...v2.6.5
 [2.6.4]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.3...v2.6.4
