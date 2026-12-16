@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor is now 0.25.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. Measured on oam 0.25.0: the MCP handshake on a Node host, an oam
+  host and under `CADDY_MCP_SANDBOX=1` (all 18 tools listed), `oam check .` clean
+  through `npm run typecheck`, the launcher suite on oam 0.25.0, and the live-Caddy
+  integration suite (40 tests) against a scratch Caddy v2.11.4. The CLAUDE.md
+  startup table was not re-measured. oam 0.25.0 is a package-manager release --
+  every change in it is in the package commands (`install`, `add`, `update`, the
+  lockfile and `.npmrc` key reporting, `oam_pkg` / registry-client) -- and `oam
+  run`, `oam compile`, `oam check` and the sandbox flag tables are unchanged.
+  The oam behaviour notes in `src/api.ts` and the launcher were re-measured on
+  0.25.0 and hold: a fetch timeout is still a `TimeoutError` with Node's wording,
+  oam's `node:http` still ignores a request's `signal`, oam still sets no undici
+  dispatcher symbol, and the `--permission` / `--allow-net` / `--allow-env`
+  semantics are unchanged. 0.24.0 is now below the floor and passed over.
+- The Yaw MCP floor is now 1.2.10 (`YAW_MCP_MIN` in
+  `scripts/check-yaw-mcp-floor.mjs`, and the README's "Tested with" line). Yaw MCP
+  1.2.10 pins `@yawlabs/mcp-compliance` `0.21.5` exactly (1.1.18 pinned
+  `^0.20.4`); this repo has no such devDependency, so only the recorded range
+  moved. Nothing in 1.2.0..1.2.10 needs a server-side change here: Yaw MCP 1.2.8
+  reads tool annotations for its policy tiers, and all 18 tools already carry
+  `readOnlyHint` and `destructiveHint` (8 read-only, 9 destructive writes, and
+  `caddy_add_route` an additive write with `destructiveHint: false`), so none is
+  refused under a `readOnly: true` policy.
+
 ## [2.8.0] — 2026-12-14
 
 ### Security
