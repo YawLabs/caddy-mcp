@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor is now 0.27.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. oam 0.26.0 re-sizes the HTTP/1 `FRESH_GATE` reuse wait to 250 us
+  and routes Windows arm64 SHA-1/256/384/512 through ring; 0.27.0 makes
+  `process.execArgv` list node flags in argv order and as spelled, adds
+  `--pending-deprecation` and `--process-timeout` to the hostable flag tables,
+  honors `child.unref()`/`ref()` and `windowsVerbatimArguments` on non-shell
+  Windows spawns, starts a POSIX `detached: true` child in a new session
+  (`setsid`, so `process.kill(-pid)` reaches its group), gates an unreadable
+  trust file as `OAM-PKG0007`, caps the V8 bytecode cache at
+  `OAM_CODE_CACHE_MAX_BYTES` (512 MiB), and narrows the proven-origin
+  `FRESH_GATE` skip to idempotent methods proved by idle survival. The rest of
+  0.27.0 is `oam install` / `add` / `update` lifecycle-script trust
+  (`--allow-scripts`, `OAM_TRUST_FILE`, `--strict-scripts`) and perf-only
+  hashing/resolver work. None of it changes what this launcher calls (`oam run`,
+  `oam compile`, `oam check`), and nothing here uses oam's package commands, so
+  no launcher code changed beyond the floor, its notes and the fixtures.
+  Verified on the installed oam 0.27.0 (aarch64-pc-windows-msvc,
+  `oam --version` -> "oam 0.27.0") hosted as `oam run dist/index.js`: a full MCP
+  handshake listing all 18 tools (the handshake is `initialize` + `tools/list`;
+  every tool dials the live Caddy admin API, so no `tools/call` was made), and
+  `oam check .` clean through `npm run typecheck` with nothing written into the
+  working directory. The oam behaviour notes in `src/api.ts` and the launcher
+  were re-measured on 0.27.0 and hold: a fetch timeout is still `TimeoutError`
+  "The operation was aborted due to timeout" with Node's wording, oam's
+  `node:http` still ignores a request's `signal` (still not aborted after 3 s),
+  oam still sets no undici dispatcher symbol, a port-scoped `--allow-net` entry
+  still admits `fetch` and `node:http` to that port only while a bare host
+  admits every port and two `--allow-net` entries still accumulate, flags still
+  lift from right after `run` (rejected after the file, a plain argument after
+  `--`), the net grant is denied outright when omitted, and `--allow-env` still
+  hides an ungranted variable as absent rather than throwing. 0.25.0 and 0.26.x
+  are now below the floor and passed over. oam v0.27.0 publishes the same five
+  platform assets (still no linux-arm64). The launcher, README, CLAUDE.md,
+  `scripts/runtime.mjs`'s banner example and `src/tests/launcher.test.ts` moved
+  to the new floor: an at-floor host is 0.27.0, a just-below host is 0.26.x, and
+  a newer release is 0.28.x.
+- **The Yaw MCP floor is now 1.2.11** (`YAW_MCP_MIN` in
+  `scripts/check-yaw-mcp-floor.mjs`, and the README's "Tested with" line). Yaw
+  MCP 1.2.11 still pins `@yawlabs/mcp-compliance` `0.21.5` exactly, so
+  `YAW_MCP_COMPLIANCE_RANGE` is unchanged; this repo has no such devDependency,
+  so nothing to install. 1.2.11's changes are to the gateway's own oam launch
+  surface (its oam floor moves to 0.27.0, `--pending-deprecation` and
+  `--process-timeout` join the hostable node flags, `--enable-source-maps` is
+  reclassified, `--report-on-process-timeout` is refused by oam, and the Windows
+  `npx` verbatim rewrite is gated on the host oam version): nothing in the
+  server-repo contract changes and no server-side change was needed. The
+  1.2.8-1.2.10 tool-policy tiers still read `tools/list` annotations, and all 18
+  tools here already carry `readOnlyHint` and `destructiveHint` (8 read-only, 9
+  destructive writes, and `caddy_add_route` an additive write with
+  `destructiveHint: false`), so none is refused under a `readOnly: true` policy.
+- **TypeScript 7.1.2** (was already bumped in `package.json` / the lockfile in
+  the working tree; nothing reinstalled). `tsconfig.json` already carried
+  `"types": ["node"]`, which TS 7 requires now that it no longer auto-includes
+  `@types/node`. `npm run typecheck:tsc` (`tsc --noEmit`) clean, `npm run
+  lint:fix` 41 files no fixes, `npm run build` (tsup + `tsc -p
+  tsconfig.build.json`) clean, `npm test` 1150 passed / 55 skipped (the skip is
+  the live-Caddy integration suite, which needs a Caddy binary) across 15 of 16
+  files.
+
 ## [2.8.1] — 2026-12-16
 
 ### Changed
