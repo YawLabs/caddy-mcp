@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.2] — 2026-12-20
+
 ### Changed
 - **The oam floor is now 0.27.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
   oam release. oam 0.26.0 re-sizes the HTTP/1 `FRESH_GATE` reuse wait to 250 us
@@ -2173,7 +2175,8 @@ First stable release. API surface is now frozen under semver.
 - stdio transport, MCP tool annotations (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`).
 
-[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.1...HEAD
+[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.2...HEAD
+[2.8.2]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.1...v2.8.2
 [2.8.1]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.0...v2.8.1
 [2.8.0]: https://github.com/YawLabs/caddy-mcp/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/YawLabs/caddy-mcp/compare/v2.6.5...v2.7.0
