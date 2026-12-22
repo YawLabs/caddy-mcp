@@ -12,8 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   oam release. 0.28.0 is runtime and package-manager fixes: `process.execArgv` /
   `process._eval` eval flags, `Hash#update` on detached views, a single read of
   `windowsVerbatimArguments`, layout-memo invalidation on writing `fs.open`, the
-  code-cache sweep keeping its newest blob, an O(1) HTTP pool idle reaper and the
-  proven-origin `FRESH_GATE` rework, `oam update` skipping missing optional peers,
+  code-cache sweep keeping its newest blob, an O(1) HTTP pool idle reaper,
+  `oam update` skipping missing optional peers,
   `oam install` pruning extraneous lockfile entries, and `OAM_TRUST_FILE` reporting
   a missing file as `OAM-PKG0007`; the hostable node-flag tables are byte-identical
   to 0.27.0. Nothing in the launcher calls those surfaces, so no code changed
