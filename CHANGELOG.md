@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor is now 0.28.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. 0.28.0 is runtime and package-manager fixes: `process.execArgv` /
+  `process._eval` eval flags, `Hash#update` on detached views, a single read of
+  `windowsVerbatimArguments`, layout-memo invalidation on writing `fs.open`, the
+  code-cache sweep keeping its newest blob, an O(1) HTTP pool idle reaper and the
+  proven-origin `FRESH_GATE` rework, `oam update` skipping missing optional peers,
+  `oam install` pruning extraneous lockfile entries, and `OAM_TRUST_FILE` reporting
+  a missing file as `OAM-PKG0007`; the hostable node-flag tables are byte-identical
+  to 0.27.0. Nothing in the launcher calls those surfaces, so no code changed
+  beyond the floor, its notes and the fixtures. Verified on the installed oam
+  0.28.0 (aarch64-pc-windows-msvc, `oam --version` -> "oam 0.28.0") hosted as
+  `oam run dist/index.js`: a full MCP handshake listing all 18 tools (the
+  handshake is `initialize` + `tools/list`; every tool dials the live Caddy admin
+  API, so no `tools/call` was made), `oam check .` clean through `npm run
+  typecheck`, and `tsc --noEmit` clean. The oam behaviour notes in `src/api.ts`
+  and the launcher were re-measured on 0.28.0 and hold: a fetch timeout is still
+  `TimeoutError` "The operation was aborted due to timeout" with Node's wording,
+  oam's `node:http` still ignores a request's `signal` (still not aborted after
+  3 s), and oam still sets no undici dispatcher symbol. 0.27.0 and older,
+  dev builds included, are now below the floor and passed over: an at-floor host
+  is 0.28.0, a just-below host is 0.27.x, and a newer release is 0.29.x.
+- **The Yaw MCP floor is now 1.2.12** (`YAW_MCP_MIN` in
+  `scripts/check-yaw-mcp-floor.mjs`, and the README's "Tested with" line). 1.2.12
+  still pins `@yawlabs/mcp-compliance` `0.21.5` exactly, so
+  `YAW_MCP_COMPLIANCE_RANGE` is unchanged and this repo has no such devDependency
+  to install. 1.2.12's changes are the `yaw-mcp logs --follow` rotation-gap fix
+  and the gateway's own oam floor moving to 0.28.0: nothing in the server-repo
+  contract changes and no server-side change was needed.
+- **TypeScript** is already `^7.1.2` (installed 7.1.2); nothing in
+  `package.json` or the lockfile changed. Re-verified: `npm run lint:fix` 41
+  files no fixes, `npm run typecheck` (`oam check .`) clean, `npx tsc --noEmit`
+  clean, `npm run build` clean, `npm test` 1150 passed / 55 skipped across 15 of
+  16 files (the skip is the live-Caddy suite, which needs a Caddy binary).
+
 ## [2.8.2] — 2026-12-20
 
 ### Changed

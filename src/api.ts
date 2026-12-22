@@ -969,7 +969,7 @@ function describeCause(err: unknown): string | undefined {
  * preferred when one was installed -- rejected with DOMException TimeoutError
  * "The operation timed out", which contains neither "abort" nor "timeout".
  * (oam 0.18.0 switched to Node's wording, measured on the published build;
- * 0.19.1, 0.19.5, 0.20.2, 0.21.1, 0.22.0, 0.23.1, 0.24.0, 0.25.0 and 0.27.0 (the launcher's floor now) still use it.) Matching on the text alone missed that, so under oam a
+ * 0.19.1, 0.19.5, 0.20.2, 0.21.1, 0.22.0, 0.23.1, 0.24.0, 0.25.0, 0.27.0 and 0.28.0 (the launcher's floor now) still use it.) Matching on the text alone missed that, so under oam a
  * timed-out config change was never recognised as one: rule 3 of shouldRetry
  * did not fire, the write was replayed up to 1 + CADDY_MAX_RETRIES times (into
  * the false 404 / 412 rule 3 exists to prevent), and the caller got the bare
@@ -1047,7 +1047,7 @@ function sendViaUnixSocket(
     // req.destroy -- but oam's node:http ignores `signal`: a request under
     // AbortSignal.timeout(200) had still not aborted after 3 s on oam 0.16.2
     // (Node: 203 ms), which left this transport with no deadline at all there.
-    // Re-measured on oam 0.18.0, 0.19.1, 0.19.5, 0.20.2, 0.21.1, 0.22.0, 0.23.1, 0.24.0, 0.25.0 and 0.27.0:
+    // Re-measured on oam 0.18.0, 0.19.1, 0.19.5, 0.20.2, 0.21.1, 0.22.0, 0.23.1, 0.24.0, 0.25.0, 0.27.0 and 0.28.0:
     // still not aborted after 3 s (Node: 205-229 ms).
     // Once the timer has fired, every rejection that follows is reported as the
     // deadline itself: destroying a request whose response has already started
@@ -1161,7 +1161,7 @@ async function sendViaFetch(
  * exists, and it is the Agent itself.
  *
  * On oam the hook finds nothing: oam's fetch pool is its own, the symbol is
- * undefined after a fetch (measured on 0.18.0, 0.19.1, 0.19.5, 0.20.2, 0.21.1, 0.22.0, 0.23.1, 0.24.0, 0.25.0 and 0.27.0), and oam's builtin `undici`
+ * undefined after a fetch (measured on 0.18.0, 0.19.1, 0.19.5, 0.20.2, 0.21.1, 0.22.0, 0.23.1, 0.24.0, 0.25.0, 0.27.0 and 0.28.0), and oam's builtin `undici`
  * Agent emits no connect/disconnect events even when installed as the global
  * dispatcher. settleAdminRestart therefore cannot count sockets there and
  * falls back to a fixed wait instead -- see its comment. On a Node that moves
@@ -1259,13 +1259,14 @@ function originOf(origin: unknown): string | undefined {
  * where Node usually waits well under a millisecond.
  *
  * Those numbers are from oam 0.18.0; the probe has NOT been re-run on 0.19.x
- * or later, including 0.27.0, the floor now (oam's 0.19.2 to 0.27.0 release notes list no
+ * or later, including 0.28.0, the floor now (oam's 0.19.2 to 0.28.0 release notes list no
  * change to how fetch's own pool handles a closing socket; 0.22.0's move to undici 8.12.4 behaviour is about ALPN, encodings and RequestInit conversion,
  * 0.23.0's FRESH_GATE change (oam #510) only swaps the timer that waits out the 1 ms reuse window for a scheduler yield -- the window and
  * which connections it covers are unchanged -- 0.24.0's oam_pkg landing (oam #525) and oam_engine facade refactor (oam #536) touch the package
  * manager and engine module layout, 0.25.0 is a package-manager release (lockfile currency, the install/add/update commands and .npmrc key
- * reporting), 0.26.0 shrinks the FRESH_GATE window to 250 us and routes Windows arm64 SHA through ring, and 0.27.0 narrows the proven-origin
- * FRESH_GATE skip to idempotent methods proved by idle survival -- pool timings and hashing, none of it this fixed admin-restart settle wait). 0.19.1's pool fix (oam #312) does not make the wait
+ * reporting), 0.26.0 shrinks the FRESH_GATE window to 250 us and routes Windows arm64 SHA through ring, 0.27.0 narrows the proven-origin
+ * FRESH_GATE skip to idempotent methods proved by idle survival, and 0.28.0 reworks that proven-origin FRESH_GATE skip and makes the HTTP pool
+ * idle reaper O(1) -- pool timings, not fetch pool socket-close behaviour, none of it this fixed admin-restart settle wait). 0.19.1's pool fix (oam #312) does not make the wait
  * redundant: it still leaves the first request or two after a restart to the
  * closing origin socket, which is the window this wait covers. So it stays.
  */
