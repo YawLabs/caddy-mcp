@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor is now 0.29.0** (`OAM_MIN` in `bin/caddy-mcp.mjs`), the latest
+  oam release. 0.29.0 changes no runtime behavior: the v0.28.0..v0.29.0 diff is
+  conformance-harness only (`xtask/` -- the #546 watchdog-probe distinction and
+  two HTTP/2 GOAWAY cases), with every `crates/` runtime file byte-identical
+  between the tags (measured on the local oam checkout), so nothing in the
+  launcher calls anything new. Verified on the installed oam 0.29.0
+  (`oam --version` -> "oam 0.29.0") hosted as `oam run dist/index.js`: a full
+  MCP handshake listing all 18 tools (the handshake is `initialize` +
+  `tools/list`; every tool dials the live Caddy admin API, so no `tools/call`
+  was made), `oam check .` clean through `npm run typecheck`, and
+  `tsc --noEmit` clean. The oam behaviour notes in `src/api.ts` and the
+  launcher carry over to 0.29.0 unchanged: its `crates/` runtime is
+  byte-identical to 0.28.0's, where a fetch timeout is still `TimeoutError`
+  "The operation was aborted due to timeout" with Node's wording, oam's
+  `node:http` still ignores a request's `signal` (still not aborted after
+  3 s), and oam still sets no undici dispatcher symbol. 0.28.0 and older, dev
+  builds included, are now below the floor and passed over: an at-floor host
+  is 0.29.0, a just-below host is 0.28.x, and a newer release is 0.30.x.
+- **The Yaw MCP floor is now 1.2.13** (`YAW_MCP_MIN` in
+  `scripts/check-yaw-mcp-floor.mjs`, and the README's "Tested with" line). 1.2.13
+  still pins `@yawlabs/mcp-compliance` `0.21.5` exactly, so
+  `YAW_MCP_COMPLIANCE_RANGE` is unchanged and this repo has no such devDependency
+  to install. 1.2.13's changes are the gateway's own oam floor moving to 0.29.0
+  plus re-measured 0.29.0 notes: nothing in the server-repo contract changes and
+  no server-side change was needed.
+- **TypeScript** is already `^7.1.2` (installed 7.1.2); nothing in
+  `package.json` or the lockfile changed. Re-verified: `npm run lint:fix` no
+  changes, `npm run typecheck` (`oam check .`) clean, `npx tsc --noEmit` clean,
+  `npm run build` clean, `npm test` 1150 passed / 55 skipped across 15 of 16
+  files (the skip is the live-Caddy suite, which needs a Caddy binary).
+
 ## [2.8.3] — 2026-12-21
 
 ### Changed

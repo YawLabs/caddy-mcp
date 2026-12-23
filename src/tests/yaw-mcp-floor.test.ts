@@ -194,7 +194,7 @@ describe("check-yaw-mcp-floor staleness check (online, stubbed fetch)", () => {
   it("warns when the floor's mcp-compliance range has moved", () => {
     const r = runCheckerOnline(current(), registry(YAW_MCP_MIN, "9.9.9"));
     expect(r.code, r.out).toBe(0);
-    expect(r.out).toMatch(/WARNING: @yawlabs\/mcp 1\.2\.12 is the latest \(mcp-compliance 9\.9\.9\)/);
+    expect(r.out).toMatch(/WARNING: @yawlabs\/mcp 1\.2\.13 is the latest \(mcp-compliance 9\.9\.9\)/);
   });
 
   it("reports current when the floor matches the latest release", () => {
