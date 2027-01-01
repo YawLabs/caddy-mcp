@@ -53,11 +53,13 @@ vi.mock("../api.js", async (importOriginal) => {
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 
 afterAll(() => {
@@ -639,6 +641,198 @@ describe("tool handler behavior", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("profile is required");
       expect(api.configPatch).not.toHaveBeenCalled();
+    });
+
+    // ─── structuredContent (outputSchema) ─────────────────────────────────
+    //
+    // The MCP SDK rejects any non-isError result that lacks structuredContent
+    // once an outputSchema is declared, so every success path has to carry one;
+    // error results carry isError and are skipped by output validation.
+
+    it("status (configured) carries email/ca/profile from policies[0].issuers[0]", async () => {
+      const policies = [
+        {
+          subjects: ["example.com"],
+          issuers: [
+            { module: "acme", email: "ops@example.com", ca: "https://acme.example/dir", profile: "shortlived" },
+          ],
+        },
+      ];
+      api.configGet.mockResolvedValue(ok({ automation: { policies } }));
+
+      const result = await handler({ action: "status" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain("automation");
+      expect(result.structuredContent).toEqual({
+        action: "status",
+        ok: true,
+        configured: true,
+        policies,
+        email: "ops@example.com",
+        ca: "https://acme.example/dir",
+        profile: "shortlived",
+      });
+    });
+
+    it("status (configured) omits email/ca/profile when the first issuer has none", async () => {
+      const policies = [{ issuers: [{ module: "internal" }] }];
+      api.configGet.mockResolvedValue(ok({ automation: { policies } }));
+
+      const result = await handler({ action: "status" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        action: "status",
+        ok: true,
+        configured: true,
+        policies,
+      });
+      expect("email" in result.structuredContent).toBe(false);
+      expect("ca" in result.structuredContent).toBe(false);
+      expect("profile" in result.structuredContent).toBe(false);
+    });
+
+    it("status (configured) survives a tls body whose policies is not an array", async () => {
+      api.configGet.mockResolvedValue(ok({ automation: { policies: "broken" } }));
+
+      const result = await handler({ action: "status" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        action: "status",
+        ok: true,
+        configured: true,
+        policies: [],
+      });
+    });
+
+    it.each([
+      ["a null config", err(400, '{"error":"invalid traversal path at: config/apps"}')],
+      ["`apps` present without tls (200 null)", ok(null)],
+    ])("status (absent: %s) carries configured: false and empty policies", async (_label, getRes) => {
+      api.configGet.mockResolvedValue(getRes);
+
+      const result = await handler({ action: "status" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        action: "status",
+        ok: true,
+        configured: false,
+        policies: [],
+      });
+    });
+
+    it("ech_status (configured) carries the raw ECH config", async () => {
+      const ech = { configs: [{ public_name: "ech.example.test" }] };
+      api.configGet.mockResolvedValue(ok(ech));
+
+      const result = await handler({ action: "ech_status" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        action: "ech_status",
+        ok: true,
+        configured: true,
+        ech,
+      });
+    });
+
+    it("ech_status (absent) carries configured: false and ech: null", async () => {
+      api.configGet.mockResolvedValue(ok(null));
+
+      const result = await handler({ action: "ech_status" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        action: "ech_status",
+        ok: true,
+        configured: false,
+        ech: null,
+      });
+    });
+
+    it("ech_status error path has no structuredContent", async () => {
+      api.configGet.mockResolvedValue(err(500, "internal error"));
+
+      const result = await handler({ action: "ech_status" });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+    });
+
+    it.each([
+      ["set_email", { email: "test@example.com" }],
+      ["set_acme_ca", { ca: "https://ca.example/dir" }],
+      ["set_acme_profile", { profile: "shortlived" }],
+    ])("%s (PATCH success) attaches structuredContent { action, ok: true }", async (action, args) => {
+      api.configPatch.mockResolvedValue(ok());
+
+      const result = await handler({ action, ...(args as Record<string, string>) });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ action, ok: true });
+    });
+
+    it("set_email through the create-PUT fallback attaches structuredContent", async () => {
+      api.configPatch.mockResolvedValue(err(500, '{"error":"invalid traversal path at: config/apps"}'));
+      api.configGet.mockResolvedValue(err(400, '{"error":"invalid traversal path at: config/apps"}'));
+      api.configPut.mockResolvedValue(ok());
+
+      const result = await handler({ action: "set_email", email: "test@example.com" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ action: "set_email", ok: true });
+    });
+
+    it("set_acme_profile through the merge fallback attaches structuredContent", async () => {
+      subpathPatchFails();
+      api.configGet.mockResolvedValue(ok({ automation: { policies: [{ issuers: [{ module: "acme" }] }] } }));
+
+      const result = await handler({ action: "set_acme_profile", profile: "shortlived" });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ action: "set_acme_profile", ok: true });
+    });
+
+    it("set_* error and refusal results carry no structuredContent", async () => {
+      const missing = await handler({ action: "set_email" });
+      expect(missing.isError).toBe(true);
+      expect(missing.structuredContent).toBeUndefined();
+
+      api.configPatch.mockResolvedValue(err(500, "patch-fail"));
+      api.configGet.mockResolvedValue(ok([1, 2, 3]));
+      const refused = await handler({ action: "set_acme_ca", ca: "https://x.example/dir" });
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent).toBeUndefined();
+    });
+
+    it("add_tailscale_policy attaches structuredContent on a write and on the no-op repeat", async () => {
+      const subjects = ["node.tailnet.ts.net"];
+      const policy = { subjects, get_certificate: [{ via: "tailscale" }] };
+      // Write: apps/tls absent -> PUT.
+      api.configGet.mockResolvedValue(ok(null));
+      api.configPut.mockResolvedValue(ok());
+      const written = await handler({ action: "add_tailscale_policy", subjects });
+      expect(written.isError).toBeFalsy();
+      expect(api.configPut).toHaveBeenCalledWith("apps/tls", { automation: { policies: [policy] } });
+      expect(written.structuredContent).toEqual({ action: "add_tailscale_policy", ok: true });
+
+      // Repeat: the exact policy is already there -> no-op message, still structuredContent.
+      api.configGet.mockResolvedValue(ok({ automation: { policies: [policy] } }));
+      const repeat = await handler({ action: "add_tailscale_policy", subjects });
+      expect(repeat.isError).toBeFalsy();
+      expect(repeat.content[0].text).toContain("already in apps/tls.automation.policies[0]");
+      expect(repeat.structuredContent).toEqual({ action: "add_tailscale_policy", ok: true });
+
+      // Refusal (subject claimed elsewhere) is an error -> no structuredContent.
+      api.configGet.mockResolvedValue(
+        ok({ automation: { policies: [{ subjects: ["node.tailnet.ts.net"], get_certificate: [{ via: "other" }] }] } }),
+      );
+      const refused = await handler({ action: "add_tailscale_policy", subjects });
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent).toBeUndefined();
     });
 
     // The JSON key is `encrypted_client_hello`. This test pinned "apps/tls/ech"

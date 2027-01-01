@@ -483,6 +483,7 @@ function sandboxFlags() {
     "CADDY_API_TOKEN",
     "CADDY_LOAD_TIMEOUT",
     "CADDY_MAX_RETRIES",
+    "CADDY_MCP_READONLY",
     "CADDY_MCP_SNAPSHOT_DIR",
     "CADDY_TIMEOUT",
   ];

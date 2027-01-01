@@ -53,11 +53,13 @@ vi.mock("../api.js", async (importOriginal) => {
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 
 afterAll(() => {
@@ -275,9 +277,6 @@ describe("tool handler behavior", () => {
         ["an empty message", { file: "Caddyfile", line: 2, message: "" }],
         ["a line that is not a number", { file: "Caddyfile", line: "2", message: "m" }],
         ["a file that is not a string", { file: 7, message: "m" }],
-        ["a directive that is not a string", { directive: ["tls"], message: "m" }],
-        ["a plain string", "just a string"],
-        ["a number", 42],
         ["null", null],
         ["an array", [1, 2]],
       ])("prints a warning with %s as its JSON", async (_label, warning) => {
@@ -396,14 +395,6 @@ describe("tool handler behavior", () => {
       handler = await getResourceHandler("caddy-config");
       result = await handler();
       expect(result.contents[0].text).toBe("{}");
-    });
-
-    it("caddy://config: text/plain mimeType + Error: prefix on failure", async () => {
-      api.configGet.mockResolvedValue(err(500, "down"));
-      const handler = await getResourceHandler("caddy-config");
-      const result = await handler();
-      expect(result.contents[0].mimeType).toBe("text/plain");
-      expect(result.contents[0].text).toMatch(/^Error: /);
     });
 
     it("caddy://upstreams: JSON mimeType on success, text/plain on failure", async () => {

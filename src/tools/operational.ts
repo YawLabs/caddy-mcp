@@ -1,7 +1,9 @@
+import { X509Certificate } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import * as api from "../api.js";
-import { formatResult } from "../format.js";
+import { errorMessage, formatResult } from "../format.js";
+import { isReadOnly, readOnlyToolRefusal } from "../readonly.js";
 import { NAME_PATTERN } from "./routes.js";
 import { firstPolicyIssuer } from "./tls.js";
 
@@ -702,6 +704,169 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** One parsed X.509 certificate for caddy_pki's structuredContent. */
+interface PkiCertificateInfo {
+  subject: string;
+  notAfter: string;
+}
+
+/**
+ * Every `-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----` block in a
+ * string, in order. Non-greedy so consecutive blocks stay separate; a body
+ * with zero or one block is fine.
+ */
+const PEM_CERT_BLOCK = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+/**
+ * Parse PEM certificate blocks into `{ subject, notAfter }` entries for
+ * caddy_pki's structuredContent, using node:crypto's X509Certificate (no
+ * dependency). `validTo` comes back as a Go-style date string ("Dec 29 ..."),
+ * so convert it to ISO-8601 when Date can read it and fall back to the raw
+ * string otherwise. A block X509Certificate cannot parse (truncated, garbage)
+ * is skipped rather than thrown -- the formatted text still carries it.
+ */
+function parsePemCertificates(pem: string): PkiCertificateInfo[] {
+  const out: PkiCertificateInfo[] = [];
+  for (const block of pem.match(PEM_CERT_BLOCK) ?? []) {
+    try {
+      const cert = new X509Certificate(block);
+      const parsed = new Date(cert.validTo);
+      const notAfter = Number.isNaN(parsed.getTime()) ? cert.validTo : parsed.toISOString();
+      out.push({ subject: cert.subject, notAfter });
+    } catch {
+      // Skip a block that fails to parse (or has an unreadable date); the raw
+      // text output still shows it verbatim.
+    }
+  }
+  return out;
+}
+
+/**
+ * Metric name of the per-upstream health gauge, registered by Caddy's
+ * reverse_proxy handler (modules/caddyhttp/reverseproxy/metrics.go) and
+ * refreshed every 10s while the handler is provisioned. The only place Caddy
+ * exposes active/passive upstream health; /reverse_proxy/upstreams itself has
+ * just address, num_requests and fails.
+ */
+const UPSTREAM_HEALTH_METRIC = "caddy_reverse_proxy_upstreams_healthy";
+
+/**
+ * Undo Prometheus text-format escaping inside a quoted label value: `\\` -> `\`,
+ * `\"` -> `"`, `\n` -> newline. Any other backslash pair is kept verbatim so a
+ * non-standard escape loses nothing.
+ */
+function unescapePromLabel(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const next = raw[i + 1];
+    if (next === undefined) {
+      out += "\\";
+      break;
+    }
+    if (next === "\\") out += "\\";
+    else if (next === '"') out += '"';
+    else if (next === "n") out += "\n";
+    else out += "\\" + next;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Parse one Prometheus label set (the text between `{` and `}`) into name ->
+ * decoded value. Returns undefined for a malformed set (a missing `=`, an
+ * unterminated quote). Blank space and commas between labels are skipped.
+ */
+function parsePromLabelSet(inner: string): Record<string, string> | undefined {
+  const labels: Record<string, string> = {};
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && (inner[i] === " " || inner[i] === ",")) i++;
+    if (i >= inner.length) break;
+    const nameStart = i;
+    while (i < inner.length && /[A-Za-z0-9_]/.test(inner[i])) i++;
+    const name = inner.slice(nameStart, i);
+    if (name === "" || inner[i] !== "=" || inner[i + 1] !== '"') return undefined;
+    i += 2;
+    let value = "";
+    let closed = false;
+    while (i < inner.length) {
+      const ch = inner[i];
+      if (ch === "\\") {
+        value += ch + (inner[i + 1] ?? "");
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        closed = true;
+        i++;
+        break;
+      }
+      value += ch;
+      i++;
+    }
+    if (!closed) return undefined;
+    labels[name] = unescapePromLabel(value);
+  }
+  return labels;
+}
+
+/**
+ * Extract address -> healthy from a Prometheus exposition body, reading only
+ * the `caddy_reverse_proxy_upstreams_healthy{upstream="<dial>"}` gauge samples.
+ * A sample value of 1 is healthy; 0 is unhealthy; any other finite number is
+ * read as value > 0 (the gauge is 0/1 in practice, and the first matching
+ * sample for an address wins). Comment lines (`# HELP`, `# TYPE`) and any
+ * other metric are ignored; an optional trailing timestamp is ignored too.
+ *
+ * Deliberately NOT the caddy_metrics filter helpers: those exist to keep or
+ * drop display lines, not to parse sample values.
+ */
+function parseUpstreamHealth(text: string): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const prefix = `${UPSTREAM_HEALTH_METRIC}{`;
+    if (!line.startsWith(prefix)) continue;
+    // Find the closing brace, skipping over quoted label values (a value could
+    // in principle hold a '}' or a '}' escaped as part of a dial address).
+    let close = -1;
+    let inQuotes = false;
+    for (let i = prefix.length; i < line.length; i++) {
+      const ch = line[i];
+      if (inQuotes) {
+        if (ch === "\\") i++;
+        else if (ch === '"') inQuotes = false;
+      } else if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === "}") {
+        close = i;
+        break;
+      }
+    }
+    if (close < 0) continue;
+    const labels = parsePromLabelSet(line.slice(prefix.length, close));
+    if (!labels) continue;
+    const keys = Object.keys(labels);
+    // The gauge carries exactly one label, `upstream`.
+    if (keys.length !== 1 || keys[0] !== "upstream") continue;
+    const rest = line
+      .slice(close + 1)
+      .trim()
+      .split(/\s+/);
+    const value = Number(rest[0]);
+    if (!Number.isFinite(value)) continue;
+    out.set(labels.upstream, value > 0);
+  }
+  return out;
+}
+
 export function registerOperationalTools(server: McpServer) {
   server.registerTool(
     "caddy_status",
@@ -886,29 +1051,100 @@ export function registerOperationalTools(server: McpServer) {
         "so an address may appear that no current config references. A backend with requests in flight can appear " +
         "twice when its resolved address differs from the entry's text (dynamic upstreams, tcp/ or unix// dials, " +
         "placeholder dials). That extra copy always shows fails 0 and repeats num_requests, so do not sum " +
-        "num_requests across entries.",
-      inputSchema: {},
+        "num_requests across entries. " +
+        "Set health=true to also read Caddy's /metrics and correlate the " +
+        'caddy_reverse_proxy_upstreams_healthy{upstream="..."} gauge (1 = healthy, 0 = unhealthy; refreshed every ' +
+        "10s; only present when metrics are enabled and a reverse_proxy handler is configured) -- an upstream with " +
+        "no sample reports null ('unknown') in structuredContent.",
+      inputSchema: {
+        health: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            "When true, in addition to the /reverse_proxy/upstreams array, read Caddy's /metrics and correlate the " +
+              'caddy_reverse_proxy_upstreams_healthy{upstream="..."} gauge (1 = healthy, 0 = unhealthy; refreshed every ' +
+              "10s; only present when metrics are enabled and a reverse_proxy handler is configured). " +
+              "An upstream with no sample reports null ('unknown').",
+          ),
+      },
       outputSchema: {
         upstreams: z.array(
           z.object({
             address: z.string(),
             num_requests: z.number(),
             fails: z.number(),
+            healthy: z.boolean().nullable(),
           }),
         ),
+        healthAvailable: z.boolean(),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async () => {
+    async ({ health }) => {
       const res = await api.getUpstreams();
       if (!res.ok) return formatResult(res);
       const entries = Array.isArray(res.data) ? res.data : [];
-      const upstreams = entries.map((e: any) => ({
+      const base = entries.map((e: any) => ({
         address: String(e?.address ?? ""),
         num_requests: Number(e?.num_requests ?? 0),
         fails: Number(e?.fails ?? 0),
       }));
-      return { ...formatResult(res), structuredContent: { upstreams } };
+
+      // health=false/absent: keep the existing fetch (getUpstreams only) and the
+      // existing text byte-identical. The schema still demands `healthy` and
+      // `healthAvailable`, so the structured copy carries null / false.
+      if (!health) {
+        const upstreams = base.map((u) => ({ ...u, healthy: null }));
+        return { ...formatResult(res), structuredContent: { upstreams, healthAvailable: false } };
+      }
+
+      // health=true: /reverse_proxy/upstreams has no health field; the gauge in
+      // /metrics (modules/caddyhttp/reverseproxy/metrics.go) is the only source.
+      const metricsRes = await api.getMetrics();
+      if (!metricsRes.ok) {
+        // A metrics failure must not sink the upstream list that already
+        // succeeded: degrade to `healthy: null` plus a note in the second block.
+        const upstreams = base.map((u) => ({ ...u, healthy: null }));
+        return {
+          content: [
+            ...formatResult(res).content,
+            {
+              type: "text" as const,
+              text: `Health unavailable: ${errorMessage(metricsRes)}`,
+            },
+          ],
+          structuredContent: { upstreams, healthAvailable: false },
+        };
+      }
+
+      const healthByAddress = parseUpstreamHealth(metricsBodyText(metricsRes.data));
+      const upstreams = base.map((u) => {
+        const mapped = healthByAddress.get(u.address);
+        return { ...u, healthy: mapped === undefined ? null : mapped };
+      });
+
+      // Every entry gets a line, in the upstreams order, with unknown named
+      // explicitly rather than omitted -- silence read as "healthy" is the
+      // failure mode this exists to prevent.
+      const healthLines = upstreams.map((u) => {
+        const label = u.healthy === null ? "unknown" : u.healthy ? "healthy" : "unhealthy";
+        return `  ${u.address}: ${label}`;
+      });
+      const note =
+        healthByAddress.size === 0
+          ? "\nNo caddy_reverse_proxy_upstreams_healthy samples found in /metrics (metrics may be disabled, or no reverse_proxy handler is configured)."
+          : "";
+      return {
+        content: [
+          ...formatResult(res).content,
+          {
+            type: "text" as const,
+            text: `Health (caddy_reverse_proxy_upstreams_healthy):\n${healthLines.join("\n")}${note}`,
+          },
+        ],
+        structuredContent: { upstreams, healthAvailable: true },
+      };
     },
   );
 
@@ -919,7 +1155,8 @@ export function registerOperationalTools(server: McpServer) {
       description:
         "Get PKI certificate authority info or the CA certificate chain. " +
         "Note: reading the default CA 'local' (GET /pki/ca/local) provisions it if it has not been created yet, " +
-        "so a first read can write the CA's root certificate to storage -- the read is not entirely side-effect free.",
+        "so a first read can write the CA's root certificate to storage -- the read is not entirely side-effect free. " +
+        "structuredContent carries the parsed certificate list (subject + notAfter) alongside the raw text.",
       inputSchema: {
         ca: z
           .string()
@@ -932,11 +1169,52 @@ export function registerOperationalTools(server: McpServer) {
           .describe("CA ID (default: 'local')"),
         certificates: z.boolean().optional().default(false).describe("If true, return the full CA certificate chain"),
       },
+      outputSchema: {
+        ca: z.string(),
+        name: z.string().optional(),
+        rootCommonName: z.string().optional(),
+        intermediateCommonName: z.string().optional(),
+        certificates: z.array(z.object({ subject: z.string(), notAfter: z.string() })),
+      },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
     async ({ ca, certificates }) => {
       const res = certificates ? await api.getPkiCertificates(ca) : await api.getPki(ca);
-      return formatResult(res);
+      // Error responses stay plain formatResult: they are isError, and the SDK
+      // skips outputSchema validation for those (no structuredContent needed).
+      if (!res.ok) return formatResult(res);
+
+      if (certificates) {
+        // GET /pki/ca/<id>/certificates sends application/pem-certificate-chain
+        // (intermediate chain, then root) as one PEM string.
+        const certificatesParsed = typeof res.data === "string" ? parsePemCertificates(res.data) : [];
+        return { ...formatResult(res), structuredContent: { ca, certificates: certificatesParsed } };
+      }
+
+      // GET /pki/ca/<id> returns { id, name, root_common_name,
+      // intermediate_common_name, root_certificate, intermediate_certificate }
+      // (caddypki/adminapi.go, v2.11.4). Parse defensively: a non-object body
+      // answers with just the CA id and an empty list.
+      const data = isRecord(res.data) ? res.data : {};
+      const rootPem = typeof data.root_certificate === "string" ? data.root_certificate : "";
+      const intermediatePem = typeof data.intermediate_certificate === "string" ? data.intermediate_certificate : "";
+      const structuredContent: {
+        ca: string;
+        name?: string;
+        rootCommonName?: string;
+        intermediateCommonName?: string;
+        certificates: PkiCertificateInfo[];
+      } = {
+        ca,
+        certificates: [...parsePemCertificates(rootPem), ...parsePemCertificates(intermediatePem)],
+      };
+      // Optional fields go in only when Caddy actually returned a string.
+      if (typeof data.name === "string") structuredContent.name = data.name;
+      if (typeof data.root_common_name === "string") structuredContent.rootCommonName = data.root_common_name;
+      if (typeof data.intermediate_common_name === "string") {
+        structuredContent.intermediateCommonName = data.intermediate_common_name;
+      }
+      return { ...formatResult(res), structuredContent };
     },
   );
 
@@ -1002,6 +1280,9 @@ export function registerOperationalTools(server: McpServer) {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ confirm }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal("caddy_stop", "It shuts Caddy down.");
+      }
       if (!confirm) {
         return {
           isError: true,

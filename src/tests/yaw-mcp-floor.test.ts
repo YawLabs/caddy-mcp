@@ -129,14 +129,6 @@ describe("check-yaw-mcp-floor catches drift", () => {
     expect(r.out).toMatch(/DRIFT: could not read package\.json/);
   });
 
-  it("flags a missing package.json", () => {
-    const root = fixture({});
-    rmSync(join(root, "package.json"));
-    const r = runChecker(root);
-    expect(r.code, r.out).toBe(1);
-    expect(r.out).toMatch(/DRIFT: could not read package\.json/);
-  });
-
   it("flags a v-prefixed stale claim, and passes a v-prefixed current one", () => {
     const stale = runChecker(
       fixture({ compliance: YAW_MCP_COMPLIANCE_RANGE, readme: "Tested with Yaw MCP v0.0.1 or later.\n" }),

@@ -2,7 +2,10 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ApiResponse } from "../api.js";
 import * as api from "../api.js";
+import { configWriteCount } from "../configwrites.js";
 import { formatResult } from "../format.js";
+import { isReadOnly, readOnlyToolRefusal } from "../readonly.js";
+import { isSnapshotableConfig, listSnapshots, saveSnapshot } from "../snapshots.js";
 
 interface CaddyServerConfig {
   listen?: unknown;
@@ -97,6 +100,167 @@ const KNOWN_MATCHERS = new Set([
  * trailing "...").
  */
 export const NAME_PATTERN = /^(?!\.+$)[\w.-]{1,128}$/;
+
+/**
+ * The snapshot ring trigger caddy_remove_route stamps on the whole-config
+ * snapshot it takes before a removal. Shared by the save and the coalescing
+ * check, so the two can never disagree about what "a removal snapshot" is.
+ */
+const REMOVE_ROUTE_TRIGGER = "caddy_remove_route";
+
+/** What caddy_remove_route says when this call pushed the pre-removal config as snapshot [0]. */
+const REMOVE_SNAPSHOT_SAVED =
+  `The prior config was saved as snapshot [0] (trigger=${REMOVE_ROUTE_TRIGGER}): ` +
+  `caddy_revert { action: "apply", index: 0, confirm: true } restores it.`;
+
+/**
+ * What caddy_remove_route says when snapshot [0] already holds the config from
+ * before this RUN of removals. One slot covers the whole burst -- the operator
+ * gets back to the state before the first removal, not just before the last.
+ */
+const REMOVE_SNAPSHOT_COALESCED =
+  `The snapshot ring already holds the config from before this run of route removals as snapshot [0] ` +
+  `(trigger=${REMOVE_ROUTE_TRIGGER}): caddy_revert { action: "apply", index: 0, confirm: true } ` +
+  `restores it together with every route removed since.`;
+
+/**
+ * The two "nothing was captured" warnings. Kept distinct because they have
+ * different causes: the pre-read FAILED (a transient admin-API error, and the
+ * removal still went ahead) versus the pre-read succeeded with a body that is
+ * not a JSON object (Caddy answers a config-less instance with a literal
+ * `null`, which /load could never replay -- isSnapshotableConfig refuses it).
+ */
+const REMOVE_SNAPSHOT_READ_FAILED =
+  "Warning: the config could not be read before the removal, so no snapshot was captured and this removal " +
+  "cannot be undone with caddy_revert.";
+const REMOVE_SNAPSHOT_UNSNAPSHOTABLE =
+  "Warning: the prior config was empty or not a JSON object, so no snapshot was captured -- there was nothing to restore.";
+
+/** Load-balancing policies caddy_reverse_proxy writes as ``selection_policy.policy``. */
+const LOAD_BALANCING_POLICIES = [
+  "round_robin",
+  "random",
+  "least_conn",
+  "first",
+  "ip_hash",
+  "uri_hash",
+  "header",
+] as const;
+
+/**
+ * The early-return error result every handler-level argument refusal in this
+ * file shares, so none of them can forget the `isError: true` flag that keeps
+ * a caller (and the SDK's output validation) from reading a refusal as success.
+ */
+function argError(text: string) {
+  return { isError: true as const, content: [{ type: "text" as const, text }] };
+}
+
+/**
+ * Record the whole-config read taken before a caddy_remove_route removal, once
+ * the removal has come back, and say what the snapshot ring now holds.
+ *
+ * Same rule as keepPriorConfig in tools/config.ts: a success, or a deadline
+ * that fired (`outcomeUnknown`) -- Caddy goes on applying a config change after
+ * the client hangs up, so that removal may have applied -- keeps the prior
+ * config; a plain failure changed nothing and pushes nothing.
+ *
+ * COALESCING: consecutive route removals are one burst. Pushing a snapshot per
+ * removal would evict the whole-config rollback targets (caddy_load, root
+ * writes) from the 10-deep ring for a run an operator means to undo as one
+ * step. So when snapshot [0] is ALREADY a caddy_remove_route snapshot it holds
+ * the config from before the whole run, and nothing is pushed.
+ *
+ * Returns "saved" or "coalesced", or "" when the ring gained nothing because
+ * there was no snapshotable prior config (the caller words the warning).
+ */
+function recordRemovalSnapshot(prior: ApiResponse | undefined, writesBefore: number): "saved" | "coalesced" | "" {
+  if (!prior?.ok || !isSnapshotableConfig(prior.data)) return "";
+  // Coalesce ONLY when snapshot [0] is a removal snapshot AND no other config
+  // write has landed since it was taken. A leaf caddy_add_route /
+  // caddy_reverse_proxy / caddy_config_set / caddy_tls write pushes no
+  // snapshot, so [0] would still carry trigger=caddy_remove_route even though
+  // it predates that write -- coalescing onto it would make caddy_revert apply
+  // the intervening write away too. configWriteCount() counts every write that
+  // reached Caddy (2xx or outcome-unknown), so `lastRemovalSnapshotWrite` ==
+  // the count before THIS removal's own write means nothing else wrote between.
+  if (listSnapshots()[0]?.trigger === REMOVE_ROUTE_TRIGGER && lastRemovalSnapshotWrite === writesBefore) {
+    // The coalesced removal's own write has landed too (it answered 2xx or the
+    // deadline fired, same as a saving one), so move the anchor past it --
+    // otherwise the THIRD removal of a burst sees a mismatch and pushes a
+    // second snapshot, which is the ring churn coalescing exists to avoid.
+    lastRemovalSnapshotWrite = configWriteCount();
+    return "coalesced";
+  }
+  saveSnapshot(prior.data, REMOVE_ROUTE_TRIGGER);
+  lastRemovalSnapshotWrite = configWriteCount();
+  return "saved";
+}
+
+/**
+ * configWriteCount() immediately after the last caddy_remove_route snapshot
+ * (saved or coalesced). null until this process has handled one. See
+ * recordRemovalSnapshot.
+ */
+let lastRemovalSnapshotWrite: number | null = null;
+
+/** TEST HOOK: module state; suites reset it between cases alongside clearSnapshots(). */
+export const __testing = {
+  resetRemovalSnapshotAnchor(): void {
+    lastRemovalSnapshotWrite = null;
+  },
+};
+
+/** The sentence a successful caddy_remove_route reply appends about its snapshot. */
+function removalSnapshotSentence(recorded: "saved" | "coalesced"): string {
+  return recorded === "coalesced" ? REMOVE_SNAPSHOT_COALESCED : REMOVE_SNAPSHOT_SAVED;
+}
+
+/**
+ * The reply for a caddy_remove_route removal that just came back. `lead` is the
+ * tool's own success wording ("Route @id=\"x\" removed." / "Route N removed
+ * from server \"srv\"."); everything else is the snapshot side.
+ *
+ * - Success: lead plus either the snapshot sentence, or the warning saying why
+ *   nothing was captured (a failed pre-read vs an unsnapshotable body).
+ * - Failure with `outcomeUnknown` and a snapshotable prior config: keep/coalesce
+ *   the snapshot and append the "If the removal applied: ..." sentence, the
+ *   same hedge timedOutChange uses in tools/config.ts. A removal that did not
+ *   apply leaves that snapshot as simply the config read just before it.
+ * - Any other failure: formatResult unchanged -- nothing was changed, and the
+ *   snapshot ring gains nothing.
+ */
+function removalResult(lead: string, prior: ApiResponse | undefined, res: ApiResponse, writesBefore: number) {
+  if (res.ok) {
+    const recorded = recordRemovalSnapshot(prior, writesBefore);
+    if (recorded !== "") {
+      return { content: [{ type: "text" as const, text: `${lead} ${removalSnapshotSentence(recorded)}` }] };
+    }
+    // Nothing kept: say why. A read that SUCCEEDED with a non-object body
+    // (null on a config-less instance) is a different case from a read that
+    // FAILED, and the wording must not blame a read failure that did not happen.
+    const warning = prior?.ok ? REMOVE_SNAPSHOT_UNSNAPSHOTABLE : REMOVE_SNAPSHOT_READ_FAILED;
+    return { content: [{ type: "text" as const, text: `${lead} ${warning}` }] };
+  }
+  if (res.outcomeUnknown === true) {
+    // Only a snapshotable prior config can be kept here; a timed-out removal
+    // with nothing to restore is passed through as the api layer worded it.
+    const recorded = recordRemovalSnapshot(prior, writesBefore);
+    if (recorded !== "") {
+      const base = formatResult(res);
+      return {
+        ...base,
+        content: [
+          {
+            type: "text" as const,
+            text: `${base.content[0].text} If the removal applied: ${removalSnapshotSentence(recorded)}`,
+          },
+        ],
+      };
+    }
+  }
+  return formatResult(res);
+}
 
 /**
  * Serialize as many WHOLE routes as fit under ROUTES_JSON_MAX_CHARS.
@@ -596,7 +760,10 @@ export function registerRouteTools(server: McpServer) {
         "With `id`: written via PATCH under that @id, so repeat calls REPLACE in place (idempotent; strongly recommended for managed routes). " +
         "Without `id`: APPENDED — calling twice duplicates the route (non-idempotent). " +
         "@ids are config-global: an `id` colliding with a non-route object is refused, and an @id already on a route updates that route in place regardless of `server`. " +
-        "Upstream scheme is honored: `https://` gets TLS + port 443, `http://` gets port 80, anything else is dialed in the clear as written. Mixing https:// and non-https in `to` is refused (the TLS transport covers the whole handler) — split into two routes or use caddy_add_route.",
+        "Upstream scheme is honored: `https://` gets TLS + port 443, `http://` gets port 80, anything else is dialed in the clear as written. Mixing https:// and non-https in `to` is refused (the TLS transport covers the whole handler) — split into two routes or use caddy_add_route. " +
+        "Load balancing and retries: `loadBalancing` picks the selection policy (`header` also requires `loadBalancingField`, the header name to hash — Caddy rejects the config with 'header field is required' without it); `retries`, `tryDuration` and `tryInterval` are Caddy's `load_balancing` retry knobs, durations given as Caddy duration strings like '250ms' / '3s'. " +
+        "Active health checks: `healthCheck.path` maps to Caddy's `health_checks.active.uri` (`path` is deprecated there), `healthCheck.status` maps to `expect_status`; active checks only run when a path (uri) is set, so `healthCheck.path` is required. " +
+        "None of these are written unless given, so a plain call produces the same handler JSON as before.",
       inputSchema: {
         from: z
           .string()
@@ -627,6 +794,55 @@ export function registerRouteTools(server: McpServer) {
               "When the server does not exist, this tool creates it with these addresses and this route in one strictly-create PUT (never overwrites an existing server). " +
               "Ignored when the server already exists.",
           ),
+        loadBalancing: z
+          .enum(LOAD_BALANCING_POLICIES)
+          .optional()
+          .describe(
+            "Optional load-balancing selection policy written to `load_balancing.selection_policy.policy` (Caddy's default is random). " +
+              "'header' hashes a request header and requires `loadBalancingField`.",
+          ),
+        loadBalancingField: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Header name hashed by the 'header' selection policy (`load_balancing.selection_policy.field`). " +
+              "Required when `loadBalancing` is 'header' (Caddy refuses the config with 'header field is required' without it), and refused when `loadBalancing` is anything else.",
+          ),
+        tryInterval: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Wait between retry attempts, as a Caddy duration string (e.g. '250ms'). Written to `load_balancing.try_interval`; Caddy defaults it to 250ms when `tryDuration` is set and this is omitted.",
+          ),
+        tryDuration: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "How long to keep trying other upstreams for one request, as a Caddy duration string (e.g. '3s'). Written to `load_balancing.try_duration`.",
+          ),
+        retries: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe(
+            "Maximum retries per request, written to `load_balancing.retries`. Caddy's default is 0 (no retries).",
+          ),
+        healthCheck: z
+          .object({
+            path: z.string().min(1),
+            interval: z.string().min(1).optional(),
+            timeout: z.string().min(1).optional(),
+            status: z.number().int().min(100).max(599).optional(),
+          })
+          .optional()
+          .describe(
+            "Optional active health check (`health_checks.active`). `path` is required and maps to Caddy's `uri` (Caddy's own `path` there is deprecated), because active checks only run when a uri/path/port is set. " +
+              "`interval` and `timeout` are Caddy duration strings (default 30s / 5s); `status` maps to `expect_status` (the status code a healthy backend answers; Caddy accepts 2xx by default).",
+          ),
       },
       annotations:
         // destructiveHint is TRUE because the hint covers the whole tool and a host
@@ -638,7 +854,25 @@ export function registerRouteTools(server: McpServer) {
         // worst-case rule as caddy_config_set and caddy_config_by_id.
         { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    async ({ from, to, server: srv, id, listen }) => {
+    async ({
+      from,
+      to,
+      server: srv,
+      id,
+      listen,
+      loadBalancing,
+      loadBalancingField,
+      tryInterval,
+      tryDuration,
+      retries,
+      healthCheck,
+    }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal(
+          "caddy_reverse_proxy",
+          "It writes a reverse proxy route (and may create its server).",
+        );
+      }
       // Trim before parsing so surrounding whitespace doesn't become part of a
       // matcher: "  /api" is a legitimate path, but parsing it untrimmed yields
       // host ["   "] alongside it.
@@ -667,6 +901,46 @@ export function registerRouteTools(server: McpServer) {
           content: [{ type: "text" as const, text: `Error: ${plan.error}` }],
         };
       }
+      // Handler-level argument checks on the load-balancing / health-check
+      // params. The zod schema already enforces the shapes at the MCP boundary,
+      // but handler tests (and any in-process caller) call the handler directly
+      // and bypass it, so each refusal here is the one that can actually fire.
+      //
+      // `header` selection policy: Caddy's HeaderHashSelection.Provision errors
+      // with "header field is required" when `field` is empty, so writing the
+      // policy without a header name produces a config Caddy rolls back. Refuse
+      // up front, naming the fix.
+      if (loadBalancing === "header" && !loadBalancingField) {
+        return argError(
+          `Error: loadBalancing "header" requires loadBalancingField (the header name whose value is hashed to pick an upstream). ` +
+            `Caddy rejects the config with "header field is required" without it. Add loadBalancingField: "X-Header-Name", ` +
+            `or pick a policy that needs no field (e.g. "round_robin").`,
+        );
+      }
+      // The converse: a field with no `header` policy would be written into a
+      // selection_policy no Caddy module reads (every other policy ignores
+      // `field`), so the operator would believe the header is being hashed when
+      // it is not. Refuse rather than silently dropping it.
+      if (loadBalancingField && loadBalancing !== "header") {
+        return argError(
+          `Error: loadBalancingField is only read by loadBalancing "header", but loadBalancing is ` +
+            `${loadBalancing === undefined ? "unset" : `"${loadBalancing}"`}. Set loadBalancing: "header" with this field, ` +
+            `or drop loadBalancingField.`,
+        );
+      }
+      // Active health checks only run when Caddy sees a uri/path/port
+      // (ActiveHealthChecks.IsEnabled). `path` is the only one this tool exposes
+      // and it is written to `uri` (Caddy's own `path` there is deprecated), so
+      // without it the whole healthCheck block would be inert -- a backend that
+      // is down would still get requests, while the caller believes it is
+      // checked. Refuse and say what to add.
+      if (healthCheck && (typeof healthCheck.path !== "string" || healthCheck.path === "")) {
+        return argError(
+          `Error: healthCheck requires a non-empty path (the URI requested on each backend, written to Caddy's ` +
+            `health_checks.active.uri). Caddy runs active health checks only when a uri/path/port is set, so a ` +
+            `healthCheck without a path is never run. Add healthCheck: { path: "/health" }, or drop healthCheck.`,
+        );
+      }
       const cleanedTo = plan.dials;
       const proxyHandler: Record<string, unknown> = {
         handler: "reverse_proxy",
@@ -677,6 +951,48 @@ export function registerRouteTools(server: McpServer) {
       // same config as `transport` absent.
       if (plan.tls) {
         proxyHandler.transport = { protocol: "http", tls: {} };
+      }
+      // Load balancing is written ONLY when at least one of its knobs was given.
+      // Caddy's Handler.LoadBalancing is `omitempty`, so an absent block and an
+      // empty one differ on the wire the same way `transport` does -- and a plain
+      // call has to keep producing the handler JSON it always has.
+      // Shape verified against Caddy v2.11.4 (reverseproxy.go:1630): selection_policy
+      // {policy, ...}, retries, try_duration, try_interval. Durations go out as the
+      // strings the caller gave -- caddy.Duration.UnmarshalJSON parses a quoted
+      // duration string ("250ms", "3s", "1d") through ParseDuration.
+      if (
+        loadBalancing !== undefined ||
+        tryInterval !== undefined ||
+        tryDuration !== undefined ||
+        retries !== undefined
+      ) {
+        const loadBalancingJson: Record<string, unknown> = {};
+        if (loadBalancing !== undefined) {
+          loadBalancingJson.selection_policy = {
+            policy: loadBalancing,
+            ...(loadBalancingField ? { field: loadBalancingField } : {}),
+          };
+        }
+        // retries: 0 is Caddy's own default and `omitempty` on its side, so it
+        // is left out rather than written as a redundant explicit zero.
+        if (retries !== undefined && retries > 0) loadBalancingJson.retries = retries;
+        if (tryInterval !== undefined) loadBalancingJson.try_interval = tryInterval;
+        if (tryDuration !== undefined) loadBalancingJson.try_duration = tryDuration;
+        // retries: 0 alone is a no-op; do not write an empty `load_balancing: {}`
+        // block (Caddy's omitempty means an absent block is the cleaner spelling).
+        if (Object.keys(loadBalancingJson).length > 0) proxyHandler.load_balancing = loadBalancingJson;
+      }
+      // Active health checks: `path` maps to Caddy's `active.uri` (the same
+      // module's `path` field is deprecated -- healthchecks.go warns "the 'path'
+      // option is deprecated, please use 'uri' instead!" at provision time), and
+      // `status` to `expect_status`. Absent keys stay absent so Caddy's defaults
+      // (interval 30s, timeout 5s, 2xx) apply.
+      if (healthCheck) {
+        const active: Record<string, unknown> = { uri: healthCheck.path };
+        if (healthCheck.interval !== undefined) active.interval = healthCheck.interval;
+        if (healthCheck.timeout !== undefined) active.timeout = healthCheck.timeout;
+        if (healthCheck.status !== undefined) active.expect_status = healthCheck.status;
+        proxyHandler.health_checks = { active };
       }
       // A catch-all ("/") carries no `match` key at all -- Caddy's own spelling
       // of "every request", the shape the Caddyfile adapter emits for a site
@@ -851,6 +1167,9 @@ export function registerRouteTools(server: McpServer) {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     async ({ match, handle, server: srv, terminal, id, group, listen }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal("caddy_add_route", "It writes a route (and may create its server).");
+      }
       // Key order mirrors how Caddy serializes a route ("@id" and group first);
       // absent options are left out rather than written as empty values.
       const route: Record<string, unknown> = {};
@@ -885,11 +1204,31 @@ export function registerRouteTools(server: McpServer) {
       title: "List routes",
       description:
         "List all routes on a Caddy HTTP server with a human-readable summary of matchers and handlers, followed by the raw route JSON. " +
-        "Both halves are capped on large servers: the summary at 500 routes, the JSON at 20000 characters (truncated on whole-route boundaries, so it always parses). " +
-        "Each summary line is shortened too -- lists past 5 entries and expressions past 80 characters end in '...(+N more)' / '...(+N chars)', and a line is cut at 400 characters -- so read exact values from the JSON block. " +
-        "When either cap trims output, a note says how many routes were omitted -- read the rest with caddy_config_get at 'apps/http/servers/<server>/routes'.",
+        "Also returns structuredContent ({ server, listen, routes }) for machine consumers: one entry per route with its index, @id, group, matcher summary, reverse_proxy upstream dials, handler types, and terminal flag -- capped at 500 routes like the text summary. " +
+        "Both text halves are capped on large servers: the summary at 500 routes, the JSON at 20000 characters (truncated on whole-route boundaries, so it always parses). " +
+        "Each summary line is shortened too -- lists past 5 entries and expressions past 80 characters end in '...(+N more)' / '...(+N chars)', and a line is cut at 400 characters -- so read exact values from the JSON block or structuredContent, and the rest with caddy_config_get at 'apps/http/servers/<server>/routes'.",
       inputSchema: {
         server: z.string().regex(NAME_PATTERN).optional().default("srv0").describe("Caddy server name (default: srv0)"),
+      },
+      // The structured half the SDK validates and clients read. Every non-error
+      // return has to fill it: the SDK throws "no structured content was
+      // provided" over the real transport when an output schema is declared
+      // (isError results are exempt). `id` and `group` are nullable because a
+      // route may carry neither, and Caddy accepts a numeric @id.
+      outputSchema: {
+        server: z.string(),
+        listen: z.array(z.string()),
+        routes: z.array(
+          z.object({
+            index: z.number(),
+            id: z.union([z.string(), z.number()]).nullable(),
+            group: z.string().nullable(),
+            match: z.string(),
+            upstreams: z.array(z.string()),
+            handlerTypes: z.array(z.string()),
+            terminal: z.boolean(),
+          }),
+        ),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -931,15 +1270,39 @@ export function registerRouteTools(server: McpServer) {
               text: `Server ${srv} (listen: ${listenStr}) — no routes configured`,
             },
           ],
+          structuredContent: { server: srv, listen: listen.map(String), routes: [] },
         };
       }
 
       const lines: string[] = [`Server: ${srv} (listen: ${listenStr})`, ""];
       const summarized = Math.min(routes.length, ROUTES_SUMMARY_MAX);
+      // structuredContent's rows, built in the SAME loop as the text summary so
+      // the two can never disagree about what a route holds -- and capped at the
+      // same ROUTES_SUMMARY_MAX so a 10k-route server stays bounded here too.
+      const structuredRoutes: Array<{
+        index: number;
+        id: string | number | null;
+        group: string | null;
+        match: string;
+        upstreams: string[];
+        handlerTypes: string[];
+        terminal: boolean;
+      }> = [];
       for (let i = 0; i < summarized; i++) {
         const rawRoute = routes[i];
         if (!rawRoute || typeof rawRoute !== "object") {
           lines.push(`  Route ${i}: <invalid>`);
+          // Keep the row so the structured index still matches the text's
+          // "Route N", and give the schema-valid empty shape.
+          structuredRoutes.push({
+            index: i,
+            id: null,
+            group: null,
+            match: "",
+            upstreams: [],
+            handlerTypes: [],
+            terminal: false,
+          });
           continue;
         }
         const route = rawRoute as CaddyRoute;
@@ -957,6 +1320,14 @@ export function registerRouteTools(server: McpServer) {
               : "";
         const groupVal = typeof route.group === "string" ? route.group : undefined;
         const group = groupVal ? ` group="${groupVal}"` : "";
+        // The structured @id keeps the config's own type (a string or a finite
+        // number, as Caddy indexes both); an empty string is not an id.
+        const structuredId =
+          typeof rawId === "string" && rawId
+            ? rawId
+            : typeof rawId === "number" && Number.isFinite(rawId)
+              ? rawId
+              : null;
 
         const matchList: unknown[] = Array.isArray(route.match) ? route.match : [];
         const matchers = matchList
@@ -996,12 +1367,25 @@ export function registerRouteTools(server: McpServer) {
           .join(" | ");
 
         const handleList: unknown[] = Array.isArray(route.handle) ? route.handle : [];
+        // Collected alongside the text summary: every handler name (strings
+        // only, in order) and every dial string found on a top-level
+        // reverse_proxy handler's upstreams. Flattened so a route with two
+        // reverse_proxy handlers lists both handlers' upstreams in one array.
+        const handlerTypes: string[] = [];
+        const upstreamDials: string[] = [];
         const handlers = handleList
           .map((rawHandler) => {
             if (!rawHandler || typeof rawHandler !== "object") return "unknown";
             const h = rawHandler as CaddyHandler;
+            if (typeof h.handler === "string") handlerTypes.push(h.handler);
             if (h.handler === "reverse_proxy") {
               const upstreamsArr: unknown[] = Array.isArray(h.upstreams) ? h.upstreams : [];
+              for (const u of upstreamsArr) {
+                if (u && typeof u === "object") {
+                  const dial = (u as CaddyUpstream).dial;
+                  if (typeof dial === "string") upstreamDials.push(dial);
+                }
+              }
               const upstreams = safeJoin(
                 upstreamsArr.map((u) => {
                   if (u && typeof u === "object") {
@@ -1051,6 +1435,17 @@ export function registerRouteTools(server: McpServer) {
         // matcher sets, a long handler chain, an outsized @id). The full route
         // is always in the JSON block, or via caddy_config_get.
         lines.push(clipText(`  Route ${i}:${id}${group} ${matchers} → ${handlers}${terminal}`, ROUTE_LINE_MAX_CHARS));
+        structuredRoutes.push({
+          index: i,
+          id: structuredId,
+          group: typeof groupVal === "string" && groupVal ? groupVal : null,
+          // The SAME (clipped/capped) matcher summary the text line carries, not
+          // a second full-string rendering -- one rendering keeps the two in step.
+          match: matchers,
+          upstreams: upstreamDials,
+          handlerTypes,
+          terminal: route.terminal === true,
+        });
       }
       if (summarized < routes.length) {
         lines.push(
@@ -1071,7 +1466,10 @@ export function registerRouteTools(server: McpServer) {
           text: `[JSON block truncated: showing ${shown} of ${routes.length} routes to stay under ${ROUTES_JSON_MAX_CHARS} characters. Read the rest with caddy_config_get at path 'apps/http/servers/${srv}/routes', or one route at a time with caddy_config_by_id.]`,
         });
       }
-      return { content };
+      return {
+        content,
+        structuredContent: { server: srv, listen: listen.map(String), routes: structuredRoutes },
+      };
     },
   );
 
@@ -1082,7 +1480,8 @@ export function registerRouteTools(server: McpServer) {
       description:
         "Remove a route. Target by @id (preferred — stable across reorderings) or by array index on a specific server. Index-based removal reads the route at that index and deletes it with an If-Match precondition, so a concurrent insert or reorder makes the call fail (412, or a 'routes changed' error) instead of removing a different route; prefer @id when possible. " +
         "Only the @id mode is idempotent: a repeat call cannot remove a different route, it just reports the id as gone. The index mode is NOT — Caddy re-packs the routes array after a removal, so calling with index 2 twice removes TWO DIFFERENT routes. " +
-        "@ids are config-global in Caddy (NOT route-scoped): if `id` resolves to a non-route object (TLS issuer, server, etc.) the call refuses rather than deleting it.",
+        "@ids are config-global in Caddy (NOT route-scoped): if `id` resolves to a non-route object (TLS issuer, server, etc.) the call refuses rather than deleting it. " +
+        'A whole-config snapshot is taken BEFORE the removal (caddy_revert { action: "apply", index: 0, confirm: true } puts it back), and consecutive removals are coalesced: one burst keeps the config from before the FIRST removal as snapshot [0], so a run of removals cannot evict the ring\'s whole-config rollback targets. A removal whose outcome is unknown (timeout) keeps the snapshot too; a plain failure changed nothing and stores none.',
       inputSchema: {
         id: z
           .string()
@@ -1112,6 +1511,9 @@ export function registerRouteTools(server: McpServer) {
         { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ id, index, server: srv, confirm }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal("caddy_remove_route", "It removes a route and snapshots the prior config.");
+      }
       const noTarget = {
         isError: true,
         content: [{ type: "text" as const, text: "Error: must provide either id or index" }],
@@ -1129,6 +1531,31 @@ export function registerRouteTools(server: McpServer) {
           ],
         };
       }
+      // Whole-config read taken BEFORE anything is removed, so the snapshot ring
+      // holds a state that can actually be restored. Done after the confirm gate
+      // and the target check above (a confirm=false or no-target call touches
+      // nothing) and BEFORE the per-target reads: the per-index GET must stay the
+      // LAST read before DELETE at the same path so it is the one arming that
+      // path's If-Match (api.ts caches ETags per exact path, and this root read
+      // arms /config, not /config/.../routes/<i>).
+      //
+      // The confirmed-but-targetless case is answered BEFORE the read, so a call
+      // that names neither id nor index still sends nothing at all.
+      if (!id && index === undefined) return noTarget;
+      //
+      // The read is best-effort: a failure here must not block the removal the
+      // caller asked for, so `prior` is passed through and the reply carries a
+      // warning saying no snapshot was captured. A mocked configGet resolving
+      // undefined (tests) folds into the same "no prior" case.
+      //
+      // The explicit "" is the config ROOT (normalizePath treats "" and "/" the
+      // same, so this is the same GET /config/ a bare call sends); it is spelled
+      // out so a `path` argument is always a string.
+      const prior = await api.configGet("");
+      // Captured BEFORE this removal's own write: recordRemovalSnapshot
+      // compares it against the count right after the snapshot it saved, so a
+      // write in between (which pushed no snapshot) breaks the coalescing.
+      const writesBefore = configWriteCount();
       if (id) {
         // GET before DELETE, mirroring caddy_reverse_proxy's guard on the write
         // path. @ids are config-global in Caddy, not route-scoped, so
@@ -1160,8 +1587,7 @@ export function registerRouteTools(server: McpServer) {
           };
         }
         const res = await api.configByIdDelete(id);
-        if (res.ok) return { content: [{ type: "text" as const, text: `Route @id="${id}" removed.` }] };
-        return formatResult(res);
+        return removalResult(`Route @id="${id}" removed.`, prior, res, writesBefore);
       }
       // The id branch always returns, so this is the confirmed call that named
       // neither target (an unconfirmed one was answered above).
@@ -1232,10 +1658,7 @@ export function registerRouteTools(server: McpServer) {
         };
       }
       const res = await api.configDelete(itemPath);
-      if (res.ok) {
-        return { content: [{ type: "text" as const, text: `Route ${index} removed from server "${srv}".` }] };
-      }
-      return formatResult(res);
+      return removalResult(`Route ${index} removed from server "${srv}".`, prior, res, writesBefore);
     },
   );
 }

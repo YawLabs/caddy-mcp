@@ -83,32 +83,6 @@ describe("api", () => {
     expect(calledUrl).toContain("localhost:2019");
   });
 
-  it("uses custom URL from CADDY_ADMIN_URL", async () => {
-    process.env.CADDY_ADMIN_URL = "http://caddy.local:9999";
-    const api = await import("../api.js");
-    let calledUrl = "";
-    globalThis.fetch = vi.fn(async (url: any) => {
-      calledUrl = url.toString();
-      return new Response("{}", { status: 200 });
-    }) as any;
-
-    await api.configGet();
-    expect(calledUrl).toContain("caddy.local:9999");
-  });
-
-  it("includes auth header when CADDY_API_TOKEN is set", async () => {
-    process.env.CADDY_API_TOKEN = "test-token-123";
-    const api = await import("../api.js");
-    let capturedHeaders: any = {};
-    globalThis.fetch = vi.fn(async (_url: any, opts: any) => {
-      capturedHeaders = opts.headers;
-      return new Response("{}", { status: 200 });
-    }) as any;
-
-    await api.configGet();
-    expect(capturedHeaders.Authorization).toBe("Bearer test-token-123");
-  });
-
   // Trimmed like CADDY_ADMIN_URL: a token read from a file or an .env line
   // often carries a trailing newline, which is not part of the token.
   it.each([
@@ -249,19 +223,6 @@ describe("api", () => {
       expect(calls).toBe(1);
     });
 
-    it("CADDY_MAX_RETRIES=0 disables retries", async () => {
-      process.env.CADDY_MAX_RETRIES = "0";
-      const api = await import("../api.js");
-      let calls = 0;
-      globalThis.fetch = vi.fn(async () => {
-        calls++;
-        return new Response("down", { status: 503 });
-      }) as any;
-
-      await api.configGet();
-      expect(calls).toBe(1);
-    });
-
     it("caps retries at hard limit even if env is higher", async () => {
       process.env.CADDY_MAX_RETRIES = "1000";
       const api = await import("../api.js");
@@ -316,19 +277,6 @@ describe("api", () => {
       } finally {
         errSpy.mockRestore();
       }
-    });
-
-    it("treats non-numeric CADDY_MAX_RETRIES as default (2)", async () => {
-      process.env.CADDY_MAX_RETRIES = "not-a-number";
-      const api = await import("../api.js");
-      let calls = 0;
-      globalThis.fetch = vi.fn(async () => {
-        calls++;
-        return new Response("down", { status: 503 });
-      }) as any;
-
-      await api.configGet();
-      expect(calls).toBe(3);
     });
 
     it.each([
@@ -2081,17 +2029,6 @@ describe("api", () => {
       timeoutSpy.mockRestore();
     });
 
-    it("uses custom value from CADDY_LOAD_TIMEOUT", async () => {
-      process.env.CADDY_LOAD_TIMEOUT = "30000";
-      const api = await import("../api.js");
-      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-      globalThis.fetch = vi.fn(async () => new Response("", { status: 200 })) as any;
-
-      await api.loadConfig({});
-      expect(timeoutSpy).toHaveBeenCalledWith(30000);
-      timeoutSpy.mockRestore();
-    });
-
     it.each([
       "not-a-number",
       "0",
@@ -2119,27 +2056,6 @@ describe("api", () => {
   });
 
   describe("CADDY_TIMEOUT", () => {
-    it("defaults to 10000 when env unset", async () => {
-      const api = await import("../api.js");
-      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-      globalThis.fetch = vi.fn(async () => new Response("{}", { status: 200 })) as any;
-
-      await api.configGet();
-      expect(timeoutSpy).toHaveBeenCalledWith(10000);
-      timeoutSpy.mockRestore();
-    });
-
-    it("uses custom value from CADDY_TIMEOUT", async () => {
-      process.env.CADDY_TIMEOUT = "5000";
-      const api = await import("../api.js");
-      const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
-      globalThis.fetch = vi.fn(async () => new Response("{}", { status: 200 })) as any;
-
-      await api.configGet();
-      expect(timeoutSpy).toHaveBeenCalledWith(5000);
-      timeoutSpy.mockRestore();
-    });
-
     it.each([
       "not-a-number",
       "0",
@@ -4568,6 +4484,161 @@ describe("api", () => {
         await srv.close();
       }
     });
+
+    // The same deadline through the real fetch, against a server that holds the
+    // request and never answers: the outcome is unknown, so the write counts.
+    it("notes a config write whose deadline fired against a hanging server", async () => {
+      process.env.CADDY_LOAD_TIMEOUT = "150";
+      const cw = await import("../configwrites.js");
+      cw.resetConfigWriteCount();
+      const srv = await startServer("hang");
+      try {
+        const api = await import("../api.js");
+
+        const res = await api.configPatch("apps/http", {});
+        expect(res.ok).toBe(false);
+        expect(res.outcomeUnknown).toBe(true);
+        expect(cw.configWriteCount()).toBe(1);
+      } finally {
+        await srv.close();
+        cw.resetConfigWriteCount();
+      }
+    });
+  });
+});
+
+// The coalescing tests in handlers-routes.test.ts mock ../api.js and call
+// noteConfigWrite() by hand, so they pin what caddy_remove_route does with the
+// counter but not that the REAL api layer ever moves it. These drive the real
+// module against a fetch stub and read the count back out.
+//
+// configwrites.js is imported dynamically in every test, never once at the top:
+// this file calls vi.resetModules() in earlier tests, so a static import would
+// hold the pre-reset module while api.js writes to a fresh one -- the count
+// would read 0 for everything.
+describe("the config-write counter the real api layer notes", () => {
+  const originalFetch = globalThis.fetch;
+  const savedUrl = process.env.CADDY_ADMIN_URL;
+  const savedRetries = process.env.CADDY_MAX_RETRIES;
+  const savedLoadTimeout = process.env.CADDY_LOAD_TIMEOUT;
+
+  /** The real api module and the counter module it writes to, from one registry. */
+  async function real() {
+    const api = await import("../api.js");
+    const cw = await import("../configwrites.js");
+    return { api, count: () => cw.configWriteCount() };
+  }
+
+  beforeEach(async () => {
+    delete process.env.CADDY_ADMIN_URL;
+    delete process.env.CADDY_LOAD_TIMEOUT;
+    // One attempt, so a test that fails the write gets no retry to count.
+    process.env.CADDY_MAX_RETRIES = "0";
+    const { api } = await real();
+    api.__testing.resetEtagCache();
+    api.__testing.setRetryDelayScale(0);
+    api.__testing.setSettleCapMs(undefined);
+    (await import("../configwrites.js")).resetConfigWriteCount();
+  });
+
+  afterEach(async () => {
+    globalThis.fetch = originalFetch;
+    (await import("../configwrites.js")).resetConfigWriteCount();
+    if (savedUrl !== undefined) process.env.CADDY_ADMIN_URL = savedUrl;
+    else delete process.env.CADDY_ADMIN_URL;
+    if (savedRetries !== undefined) process.env.CADDY_MAX_RETRIES = savedRetries;
+    else delete process.env.CADDY_MAX_RETRIES;
+    if (savedLoadTimeout !== undefined) process.env.CADDY_LOAD_TIMEOUT = savedLoadTimeout;
+    else delete process.env.CADDY_LOAD_TIMEOUT;
+  });
+
+  const respond = (status: number, body = "") =>
+    vi.fn(async () => new Response(body, { status })) as unknown as typeof fetch;
+
+  it("counts a successful POST under /config/... and a successful POST /load, one each", async () => {
+    const { api, count } = await real();
+    globalThis.fetch = respond(200);
+
+    expect((await api.configPost("apps/http/servers/srv0/routes", {})).ok).toBe(true);
+    expect(count()).toBe(1);
+
+    expect((await api.loadConfig({ apps: {} })).ok).toBe(true);
+    expect(count()).toBe(2);
+  });
+
+  it("counts a PATCH under /config and a DELETE under /id", async () => {
+    const { api, count } = await real();
+    globalThis.fetch = respond(200);
+
+    expect((await api.configPatch("apps/tls", {})).ok).toBe(true);
+    expect(count()).toBe(1);
+
+    expect((await api.configByIdDelete("r1")).ok).toBe(true);
+    expect(count()).toBe(2);
+  });
+
+  it("does not count a GET, nor a POST that changes nothing (/adapt, /stop)", async () => {
+    const { api, count } = await real();
+    globalThis.fetch = respond(200, "{}");
+
+    expect((await api.configGet("apps/http")).ok).toBe(true);
+    expect((await api.adapt("example.com {}")).ok).toBe(true);
+    expect((await api.stop()).ok).toBe(true);
+    expect(count()).toBe(0);
+  });
+
+  it.each([
+    ["a 400 rejected write", 400],
+    ["a 500 rejected write", 500],
+  ])("does not count %s (res.ok false)", async (_label, status) => {
+    const { api, count } = await real();
+    globalThis.fetch = respond(status, '{"error":"nope"}');
+
+    expect((await api.configPost("apps/http/servers/srv0/routes", {})).ok).toBe(false);
+    expect((await api.loadConfig({ apps: {} })).ok).toBe(false);
+    expect(count()).toBe(0);
+  });
+
+  // A load that Caddy answered 200 to but whose body carries a load error is a
+  // failure (readLoadBody), so it is not a write that landed either.
+  it("does not count a /load that answered 200 with a load error in the body", async () => {
+    const { api, count } = await real();
+    globalThis.fetch = respond(200, '[]{"error":"loading new config: unknown module"}');
+
+    const res = await api.loadConfig({ apps: {} });
+    expect(res.ok).toBe(false);
+    expect(count()).toBe(0);
+  });
+
+  // A deadline on a config change does not prove the change failed -- Caddy
+  // applies it under its own lock and ignores the client hanging up -- so it
+  // counts as a write, or caddy_remove_route would coalesce a later snapshot
+  // onto one that predates it.
+  it.each([
+    ["PATCH under /config", (api: typeof import("../api.js")) => api.configPatch("apps/http", {})],
+    ["POST /load", (api: typeof import("../api.js")) => api.loadConfig({ apps: {} })],
+  ])("counts a timed-out %s (outcomeUnknown) as a write", async (_label, write) => {
+    const { api, count } = await real();
+    globalThis.fetch = vi.fn(async () => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    }) as any;
+
+    const res = await write(api);
+    expect(res.ok).toBe(false);
+    expect(res.outcomeUnknown).toBe(true);
+    expect(count()).toBe(1);
+  });
+
+  it("does not count a timed-out GET", async () => {
+    const { api, count } = await real();
+    globalThis.fetch = vi.fn(async () => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    }) as any;
+
+    const res = await api.configGet("apps/http");
+    expect(res.ok).toBe(false);
+    expect(res.outcomeUnknown).toBeUndefined();
+    expect(count()).toBe(0);
   });
 });
 

@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { registerPrompts } from "./prompts.js";
+import { warnIfInvalidReadOnlyFlag } from "./readonly.js";
 import { registerResources } from "./resources.js";
 import { registerAdaptTools } from "./tools/adapt.js";
 import { registerConfigTools } from "./tools/config.js";
@@ -33,9 +34,13 @@ export const SERVER_INSTRUCTIONS =
   "Destructive actions (caddy_load, caddy_config_delete, caddy_config_by_id delete, caddy_remove_route, root writes, " +
   "caddy_revert apply, caddy_stop) require confirm=true. caddy_config_by_id and the route tools read through the same " +
   "path they write, so a write after one of those reads carries If-Match; a 412 means the config changed -- re-read and " +
-  "retry. Whole-config changes snapshot the prior config (last 10) for caddy_revert.";
+  "retry. Whole-config changes snapshot the prior config (last 10) for caddy_revert. " +
+  "When CADDY_MCP_READONLY is set the server is read-only: every mutating tool and action refuses without " +
+  "contacting Caddy -- use the read tools (caddy_status, caddy_list_servers, caddy_list_routes, caddy_upstreams, " +
+  "caddy_pki, caddy_metrics, caddy_tls status/ech_status, caddy_revert list/diff) for diagnosis.";
 
 export function createCaddyServer(): McpServer {
+  warnIfInvalidReadOnlyFlag();
   const server = new McpServer({ name: "caddy-mcp", version }, { instructions: SERVER_INSTRUCTIONS });
   registerConfigTools(server);
   registerRouteTools(server);
