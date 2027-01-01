@@ -383,3 +383,64 @@ describe("release.sh MCP Registry calls", () => {
     expect(stdout).toBe(expected);
   });
 });
+
+describe("server.json against the MCP Registry's field limits", () => {
+  // v0.18.0 of postgres-mcp hit this in production: the registry checks these
+  // fields at publish, which runs AFTER npm publish, so a violation leaves the
+  // version live on npm with no registry entry until a re-run. release.sh
+  // checks the same fields before the version bump; this keeps `npm test`
+  // honest about them too. Numbers from the 2025-12-11 schema server.json
+  // declares; lengths are CODE POINTS, which is what JSON Schema maxLength
+  // counts.
+  const pkg = readJson("package.json");
+  const server = readJson("server.json");
+  const releaseSh = readFileSync(resolve(repoRoot, "release.sh"), "utf-8");
+
+  it("has a 1-100 code point description", () => {
+    const length = typeof server.description === "string" ? [...server.description].length : -1;
+    expect(
+      length >= 1 && length <= 100,
+      `server.json description is ${length} code points; the registry allows 1-100`,
+    ).toBe(true);
+  });
+
+  it("has a 1-100 code point title when it declares one", () => {
+    if (server.title === undefined) return;
+    const length = typeof server.title === "string" ? [...server.title].length : -1;
+    expect(length >= 1 && length <= 100, `server.json title is ${length} code points; the registry allows 1-100`).toBe(
+      true,
+    );
+  });
+
+  it("has a registry name in the namespace pattern, 3-200 code points", () => {
+    const name = String(server.name);
+    const length = [...name].length;
+    expect(name, "name must be namespace/server").toMatch(/^[a-zA-Z0-9.-]+\/[a-zA-Z0-9._-]+$/);
+    expect(length, `name is ${length} code points; the registry allows 3-200`).toBeGreaterThanOrEqual(3);
+    expect(length, `name is ${length} code points; the registry allows 3-200`).toBeLessThanOrEqual(200);
+    expect(server.name, "server.json name must equal package.json mcpName").toBe(pkg.mcpName);
+  });
+
+  it("declares the npm package by its package.json name, over stdio", () => {
+    const packages = server.packages as Array<{
+      identifier?: string;
+      registryType?: string;
+      transport?: { type?: string };
+    }>;
+    expect(packages[0]?.registryType).toBe("npm");
+    expect(packages[0]?.identifier).toBe(pkg.name);
+    expect(packages[0]?.transport?.type).toBe("stdio");
+  });
+
+  it("release.sh checks these limits before the version bump", () => {
+    const guard = releaseSh.indexOf("REGISTRY_FIELD_ERRS=$(node -e");
+    expect(guard, "release.sh: no MCP Registry field-limit guard found").toBeGreaterThan(0);
+    const bumpAt = releaseSh.indexOf('npm version "$VERSION" --no-git-tag-version');
+    expect(bumpAt, "release.sh: version bump not found").toBeGreaterThan(0);
+    expect(guard, "the field-limit guard must run before the version bump").toBeLessThan(bumpAt);
+    expect(releaseSh).toMatch(/dLen > 100/);
+    expect(releaseSh).toMatch(/tLen > 100/);
+    expect(releaseSh).toMatch(/registryType !== "npm"/);
+    expect(releaseSh).toMatch(/server\.json violates the MCP Registry schema/);
+  });
+});

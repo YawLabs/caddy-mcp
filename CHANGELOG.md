@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Release tooling only: `release.sh` checks `server.json` against the MCP Registry's schema field limits
+  before the version bump** (step 2, before `npm version` dirties the tree and long before the tag
+  and publish). The registry validates these at the publish step (step 7), after the irreversible npm
+  publish in step 5: a violation left the version live on npm with no registry entry until a re-run,
+  which is what postgres-mcp v0.18.0 hit (a 140-code-point description, refused with HTTP 422
+  "expected length <= 100"). The check covers the description (1-100 code points) and optional title
+  (1-100), the name length and namespace pattern, `name` matching `package.json`'s `mcpName`,
+  `registryType` npm, the npm identifier and the stdio transport. `src/tests/release-metadata.test.ts` asserts the same fields on
+  every `npm test`.
+
 ## [2.9.0] — 2027-01-01
 
 ### Added
