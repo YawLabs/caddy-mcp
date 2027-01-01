@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] — 2027-01-01
+
 ### Added
 - **Read-only mode `CADDY_MCP_READONLY=1|true`.** Every mutating tool
   (`caddy_config_set`, `caddy_config_delete`, `caddy_load`, `caddy_reverse_proxy`,
@@ -2278,7 +2280,8 @@ First stable release. API surface is now frozen under semver.
 - stdio transport, MCP tool annotations (`readOnlyHint`, `destructiveHint`,
   `idempotentHint`).
 
-[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.4...HEAD
+[Unreleased]: https://github.com/YawLabs/caddy-mcp/compare/v2.9.0...HEAD
+[2.9.0]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.4...v2.9.0
 [2.8.4]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.3...v2.8.4
 [2.8.3]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.2...v2.8.3
 [2.8.2]: https://github.com/YawLabs/caddy-mcp/compare/v2.8.1...v2.8.2
