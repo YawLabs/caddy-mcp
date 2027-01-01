@@ -31,10 +31,12 @@ vi.mock("../api.js", async (importOriginal) => {
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 afterAll(() => {
   for (const [name, value] of Object.entries(AMBIENT_ENV)) {

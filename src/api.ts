@@ -1,4 +1,5 @@
 import { request as httpRequest } from "node:http";
+import { noteConfigWrite } from "./configwrites.js";
 
 const DEFAULT_URL = "http://localhost:2019";
 const TIMEOUT = 10000;
@@ -1547,6 +1548,8 @@ async function sendOnce<T = any>(
     //     the path-resource -- trusting it would risk a stale If-Match.
     //   DELETE: invalidate everything related. The path-resource is gone; any
     //     returned ETag describes a different scope.
+    if (isWrite && res.ok && (isConfigPath || path === "/load")) noteConfigWrite();
+
     if (isWrite && res.ok && isConfigPath) {
       invalidateRelated(path);
       // Same isEchoableEtag gate as the GET branch above, for the same reason: a
@@ -1675,6 +1678,9 @@ async function sendOnce<T = any>(
       // The CADDY_LOAD_TIMEOUT advice carries its ceiling: raised to or past the
       // MCP client's own request timeout, this message is never delivered (see
       // LOAD_TIMEOUT), which is worse than the timeout it was raised to avoid.
+      // A config change whose deadline fired may still have applied, so it
+      // counts as a write for coalescing purposes (configwrites.ts).
+      noteConfigWrite();
       return {
         ok: false,
         status: 0,

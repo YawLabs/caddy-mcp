@@ -30,11 +30,13 @@ const BUILT_CLI_NOTE = BUILT_CLI_SKIP ? ` (skipped: ${BUILT_CLI_SKIP})` : "";
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 
 afterAll(() => {
@@ -116,7 +118,19 @@ describe("server assembly", () => {
 
     expect(rp).toBeDefined();
     const schema = rp?.inputSchema as { properties?: Record<string, unknown>; required?: string[] };
-    expect(Object.keys(schema.properties ?? {}).sort()).toEqual(["from", "id", "listen", "server", "to"]);
+    expect(Object.keys(schema.properties ?? {}).sort()).toEqual([
+      "from",
+      "healthCheck",
+      "id",
+      "listen",
+      "loadBalancing",
+      "loadBalancingField",
+      "retries",
+      "server",
+      "to",
+      "tryDuration",
+      "tryInterval",
+    ]);
     expect((schema.required ?? []).sort()).toEqual(["from", "to"]);
   });
 
@@ -128,7 +142,14 @@ describe("server assembly", () => {
   it("advertises prompts/list and resource templates over the real transport", async () => {
     open = await connectedClient();
     const { prompts } = await open.listPrompts();
-    expect(prompts.map((p) => p.name).sort()).toEqual(["add_reverse_proxy", "enable_https", "rollback_config"]);
+    expect(prompts.map((p) => p.name).sort()).toEqual([
+      "add_reverse_proxy",
+      "add_subdomain",
+      "diagnose_upstream",
+      "enable_https",
+      "migrate_caddyfile",
+      "rollback_config",
+    ]);
     const { resourceTemplates } = await open.listResourceTemplates();
     expect(resourceTemplates.map((t) => t.uriTemplate)).toContain("caddy://config/{+path}");
   });
@@ -148,6 +169,26 @@ describe("server assembly", () => {
 
     const rb = await open.getPrompt({ name: "rollback_config" });
     expect(String((rb.messages[0]?.content as { text: string }).text)).toContain('action: "apply"');
+    // rollback_config previews with caddy_revert action diff before applying.
+    expect(String((rb.messages[0]?.content as { text: string }).text)).toContain("diff");
+
+    const diag = await open.getPrompt({ name: "diagnose_upstream", arguments: { host: "api.example.com" } });
+    expect(String((diag.messages[0]?.content as { text: string }).text)).toContain("caddy_upstreams");
+    // diagnose_upstream names the two caddy_metrics filters to try.
+    expect(String((diag.messages[0]?.content as { text: string }).text)).toContain("caddy_http_request");
+    expect(String((diag.messages[0]?.content as { text: string }).text)).toContain("reverse_proxy");
+
+    const sub = await open.getPrompt({
+      name: "add_subdomain",
+      arguments: { host: "a.example.com", upstream: "localhost:3000" },
+    });
+    expect(String((sub.messages[0]?.content as { text: string }).text)).toContain("caddy_reverse_proxy");
+
+    const mig = await open.getPrompt({
+      name: "migrate_caddyfile",
+      arguments: { caddyfile: "example.com { respond hi }" },
+    });
+    expect(String((mig.messages[0]?.content as { text: string }).text)).toContain("caddy_adapt");
 
     await expect(open.getPrompt({ name: "enable_https", arguments: {} })).rejects.toThrow(
       /Invalid arguments for prompt/,

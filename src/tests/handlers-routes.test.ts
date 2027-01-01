@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiResponse } from "../api.js";
+import { resetConfigWriteCount } from "../configwrites.js";
+import { clearSnapshots, listSnapshots, saveSnapshot } from "../snapshots.js";
+import { __testing as routesTesting } from "../tools/routes.js";
 
 // Mock the api module — all tests control responses via these mocks.
 //
@@ -53,11 +56,13 @@ vi.mock("../api.js", async (importOriginal) => {
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 
 afterAll(() => {
@@ -101,8 +106,19 @@ describe("tool handler behavior", () => {
   // mockResolvedValue / mockImplementation, so a test that forgot to set up a
   // mock passed (or failed) on whatever an earlier test left wired in.
   // Resetting drops implementations too, so each test sees only what it sets.
+  //
+  // The snapshot ring is module-level, so it is emptied around every test too:
+  // caddy_remove_route coalesces against snapshot [0], and a leftover snapshot
+  // from an earlier test would make a "saved" case read as "coalesced".
   afterEach(() => {
     vi.resetAllMocks();
+    clearSnapshots();
+    // The removal-snapshot coalescing also keys on module-level state: the
+    // write counter and the count recorded after the last removal snapshot.
+    // Leaving them behind made a case pass only when an earlier case happened
+    // to prime them, and fail when run alone with -t.
+    resetConfigWriteCount();
+    routesTesting.resetRemovalSnapshotAnchor();
   });
 
   // ─── caddy_reverse_proxy ──────────────────────────────────────────────
@@ -787,6 +803,205 @@ describe("tool handler behavior", () => {
 
       expect(api.configPost.mock.calls[0][1].match).toEqual([{ host: ["example.com"] }]);
     });
+
+    // ─── load balancing and active health checks ──────────────────────────
+
+    it("leaves both load_balancing and health_checks out when none of their params are given", async () => {
+      // Caddy's Handler fields are `omitempty`, so an absent block and an empty
+      // one are different configs -- a plain call must keep the handler JSON it
+      // has always produced.
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({ from: "api.local", to: ["localhost:3000"], server: "srv0" });
+
+      const handleArg = api.configPost.mock.calls[0][1].handle[0];
+      expect("load_balancing" in handleArg).toBe(false);
+      expect("health_checks" in handleArg).toBe(false);
+    });
+
+    it("writes selection_policy and the retry knobs into load_balancing", async () => {
+      // Shape from Caddy v2.11.4 reverseproxy.go (LoadBalancing):
+      //   selection_policy { policy, ... }, retries, try_duration, try_interval
+      // Durations are Caddy duration strings, parsed by caddy.Duration.
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({
+        from: "api.local",
+        to: ["localhost:3000", "localhost:3001"],
+        server: "srv0",
+        loadBalancing: "round_robin",
+        retries: 3,
+        tryDuration: "3s",
+        tryInterval: "250ms",
+      });
+
+      const handleArg = api.configPost.mock.calls[0][1].handle[0];
+      expect(handleArg.load_balancing).toEqual({
+        selection_policy: { policy: "round_robin" },
+        retries: 3,
+        try_duration: "3s",
+        try_interval: "250ms",
+      });
+      // No unrelated keys invented.
+      expect("health_checks" in handleArg).toBe(false);
+    });
+
+    it("writes the header name into selection_policy.field when the policy is 'header'", async () => {
+      // Caddy's HeaderHashSelection.Provision refuses the config with "header
+      // field is required" when `field` is empty, so the field has to be sent.
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({
+        from: "api.local",
+        to: ["localhost:3000"],
+        server: "srv0",
+        loadBalancing: "header",
+        loadBalancingField: "X-Api-Key",
+      });
+
+      expect(api.configPost.mock.calls[0][1].handle[0].load_balancing).toEqual({
+        selection_policy: { policy: "header", field: "X-Api-Key" },
+      });
+    });
+
+    it("attaches load_balancing for a retry knob alone, with no selection_policy", async () => {
+      // Any one of the four knobs is enough to attach the block: retries/try_*
+      // are useful without pinning a policy (Caddy defaults it to random).
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({ from: "api.local", to: ["localhost:3000"], server: "srv0", tryDuration: "3s" });
+
+      expect(api.configPost.mock.calls[0][1].handle[0].load_balancing).toEqual({ try_duration: "3s" });
+    });
+
+    it("omits retries: 0 and writes no empty load_balancing block for it", async () => {
+      // retries: 0 alone is a no-op: with nothing else given there is no block
+      // to attach, and an empty `load_balancing: {}` would be a config change
+      // that means nothing (Caddy's own field is omitempty).
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({ from: "api.local", to: ["localhost:3000"], server: "srv0", retries: 0 });
+
+      const handleArg = api.configPost.mock.calls[0][1].handle[0];
+      expect("load_balancing" in handleArg).toBe(false);
+    });
+
+    it("maps healthCheck.path -> active.uri and status -> expect_status", async () => {
+      // Caddy's ActiveHealthChecks uses `uri` (its own `path` is deprecated and
+      // warns at provision) and `expect_status`.
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({
+        from: "api.local",
+        to: ["localhost:3000"],
+        server: "srv0",
+        healthCheck: { path: "/health", interval: "10s", timeout: "2s", status: 204 },
+      });
+
+      expect(api.configPost.mock.calls[0][1].handle[0].health_checks).toEqual({
+        active: { uri: "/health", interval: "10s", timeout: "2s", expect_status: 204 },
+      });
+    });
+
+    it("writes health_checks.active with only uri when only a path is given", async () => {
+      // Absent keys stay absent so Caddy's own defaults (interval 30s, timeout
+      // 5s, 2xx) apply rather than being overridden with placeholders.
+      api.configPost.mockResolvedValue(ok());
+
+      await handler({ from: "api.local", to: ["localhost:3000"], server: "srv0", healthCheck: { path: "/health" } });
+
+      expect(api.configPost.mock.calls[0][1].handle[0].health_checks).toEqual({ active: { uri: "/health" } });
+    });
+
+    it("applies the same handler JSON on the with-id (PATCH) path", async () => {
+      // One route object, two write paths: the load-balancing / health-check
+      // block must not appear on only one of them.
+      api.configByIdGet.mockResolvedValue(
+        ok({ "@id": "api", match: [{ host: ["old.local"] }], handle: [{ handler: "reverse_proxy" }], terminal: true }),
+      );
+      api.configByIdSet.mockResolvedValue(ok());
+
+      const result = await handler({
+        from: "api.local",
+        to: ["localhost:3000", "localhost:3001"],
+        server: "srv0",
+        id: "api",
+        loadBalancing: "least_conn",
+        retries: 2,
+        healthCheck: { path: "/healthz" },
+      });
+
+      expect(result.isError).toBeFalsy();
+      const sent = api.configByIdSet.mock.calls[0][1];
+      expect(sent.handle[0].load_balancing).toEqual({ selection_policy: { policy: "least_conn" }, retries: 2 });
+      expect(sent.handle[0].health_checks).toEqual({ active: { uri: "/healthz" } });
+    });
+
+    it("refuses loadBalancing 'header' without loadBalancingField, before any API call", async () => {
+      // Caddy would answer with "header field is required" and roll the config
+      // back; refusing here names the fix instead of forwarding that error.
+      const result = await handler({
+        from: "api.local",
+        to: ["localhost:3000"],
+        server: "srv0",
+        loadBalancing: "header",
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("loadBalancingField");
+      expect(result.content[0].text).toContain("header field is required");
+      expect(api.configPost).not.toHaveBeenCalled();
+      expect(api.configPatch).not.toHaveBeenCalled();
+    });
+
+    it("refuses loadBalancingField when loadBalancing is not 'header', before any API call", async () => {
+      // Every other selection policy ignores `field`, so writing it would make
+      // the caller believe a header is being hashed when it is not.
+      const withOther = await handler({
+        from: "api.local",
+        to: ["localhost:3000"],
+        server: "srv0",
+        loadBalancing: "round_robin",
+        loadBalancingField: "X-Api-Key",
+      });
+      expect(withOther.isError).toBe(true);
+      expect(withOther.content[0].text).toContain("loadBalancingField");
+      expect(withOther.content[0].text).toContain("round_robin");
+
+      // ...and without any loadBalancing at all.
+      const alone = await handler({
+        from: "api.local",
+        to: ["localhost:3000"],
+        server: "srv0",
+        loadBalancingField: "X-Api-Key",
+      });
+      expect(alone.isError).toBe(true);
+      expect(alone.content[0].text).toContain("loadBalancingField");
+      expect(api.configPost).not.toHaveBeenCalled();
+      expect(api.configPatch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {},
+      { path: "" },
+    ])("refuses a healthCheck without a non-empty path (%j), before any API call", async (healthCheck) => {
+      // Active health checks only run when Caddy sees a uri/path/port
+      // (ActiveHealthChecks.IsEnabled), and this tool writes `path` to `uri`.
+      // A healthCheck with no path would be inert config that tricked the
+      // caller into believing backends are being checked.
+      const result = await handler({
+        from: "api.local",
+        to: ["localhost:3000"],
+        server: "srv0",
+        healthCheck,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("healthCheck");
+      expect(result.content[0].text).toContain("path");
+      expect(api.configPost).not.toHaveBeenCalled();
+      expect(api.configPatch).not.toHaveBeenCalled();
+    });
   });
 
   describe("caddy_add_route", () => {
@@ -919,14 +1134,6 @@ describe("tool handler behavior", () => {
 
       expect(text).toContain("rewrite(/new)");
       expect(text).toContain("subroute(3 routes)");
-    });
-
-    it("handles empty routes gracefully", async () => {
-      api.configGet.mockResolvedValue(ok({ listen: [":80"], routes: [] }));
-
-      const result = await handler({ server: "srv0" });
-
-      expect(result.content[0].text).toContain("no routes configured");
     });
 
     it.each([
@@ -1088,6 +1295,169 @@ describe("tool handler behavior", () => {
       expect(summary).not.toContain("Route 500:");
       expect(summary).toContain("140 more route(s) not shown");
     });
+
+    // ─── structuredContent ────────────────────────────────────────────────
+
+    it("returns structuredContent alongside the text, one row per route", async () => {
+      // The SDK validates structuredContent against outputSchema over the real
+      // transport and throws if a success return omits it, so every non-error
+      // return has to fill it. These values come from the SAME loop that builds
+      // the text summary, so the two cannot disagree.
+      api.configGet.mockResolvedValue(
+        ok({
+          listen: [":443", "100.64.0.5:443"],
+          routes: [
+            {
+              "@id": "api-route",
+              group: "api-group",
+              match: [{ host: ["api.local"] }],
+              handle: [
+                { handler: "reverse_proxy", upstreams: [{ dial: "localhost:3000" }, { dial: "localhost:3001" }] },
+              ],
+              terminal: true,
+            },
+            {
+              match: [{ path: ["/old"] }],
+              handle: [
+                { handler: "rewrite", uri: "/new" },
+                { handler: "file_server", root: "/var/www" },
+              ],
+            },
+            { match: [{ host: ["bare.local"] }], handle: [] },
+          ],
+        }),
+      );
+
+      const result = await handler({ server: "srv0" });
+
+      expect(result.structuredContent).toEqual({
+        server: "srv0",
+        listen: [":443", "100.64.0.5:443"],
+        routes: [
+          {
+            index: 0,
+            id: "api-route",
+            group: "api-group",
+            match: "host=[api.local]",
+            upstreams: ["localhost:3000", "localhost:3001"],
+            handlerTypes: ["reverse_proxy"],
+            terminal: true,
+          },
+          {
+            index: 1,
+            id: null,
+            group: null,
+            match: "path=[/old]",
+            upstreams: [],
+            handlerTypes: ["rewrite", "file_server"],
+            terminal: false,
+          },
+          {
+            index: 2,
+            id: null,
+            group: null,
+            match: "host=[bare.local]",
+            upstreams: [],
+            handlerTypes: [],
+            terminal: false,
+          },
+        ],
+      });
+    });
+
+    it("reports the same matcher text the summary line carries, and keeps numeric @ids as numbers", async () => {
+      // A numeric @id is as real as a string one (Caddy indexes both), and the
+      // schema accepts string | number | null. The `match` string is the SAME
+      // value the summary line renders (a matcher object with no recognized keys
+      // -- or a non-object entry -- reads "catch-all"; an empty `match` array
+      // joins to "" just as the line shows an empty matcher).
+      api.configGet.mockResolvedValue(
+        ok({
+          listen: [":443"],
+          routes: [
+            { "@id": 42, match: [{}], handle: [{ handler: "encode" }] },
+            { match: [], handle: [{ handler: "static_response" }] },
+          ],
+        }),
+      );
+
+      const result = await handler({ server: "srv0" });
+      const rows = result.structuredContent.routes;
+
+      expect(rows[0]).toMatchObject({ index: 0, id: 42, match: "catch-all", handlerTypes: ["encode"] });
+      expect(rows[1]).toMatchObject({ index: 1, id: null, match: "", terminal: false });
+      // The two halves agree.
+      expect(result.content[0].text).toContain("Route 0: @id=42 catch-all → encode");
+      expect(result.content[0].text).toContain("Route 1:  → static_response(200)");
+    });
+
+    it("gives a server with no routes structuredContent { routes: [] } alongside the text", async () => {
+      api.configGet.mockResolvedValue(ok({ listen: [":80"], routes: [] }));
+
+      const result = await handler({ server: "srv0" });
+
+      expect(result.content[0].text).toContain("no routes configured");
+      expect(result.structuredContent).toEqual({ server: "srv0", listen: [":80"], routes: [] });
+    });
+
+    it("maps a routeless server's absent listen to an empty array", async () => {
+      api.configGet.mockResolvedValue(ok({}));
+
+      const result = await handler({ server: "srv0" });
+
+      expect(result.structuredContent).toEqual({ server: "srv0", listen: [], routes: [] });
+    });
+
+    it("caps structuredContent.routes at the same 500-route limit as the summary", async () => {
+      // The structured list is a second view of the same capped loop; it must
+      // stay bounded too or a 10k-route server would ship megabytes of JSON.
+      api.configGet.mockResolvedValue(ok({ listen: [":443"], routes: bulkRoutes(640) }));
+
+      const result = await handler({ server: "srv0" });
+
+      expect(result.structuredContent.routes).toHaveLength(500);
+      expect(result.structuredContent.routes[499].index).toBe(499);
+    });
+
+    it("keeps a non-string handler name out of handlerTypes", async () => {
+      // handlerTypes is string names only; a non-string `handler` field (which
+      // Caddy rejects, but a hand-mutated config could carry) is skipped.
+      api.configGet.mockResolvedValue(
+        ok({ listen: [":443"], routes: [{ match: [], handle: [{ handler: 42 }, { handler: "encode" }] }] }),
+      );
+
+      const row = (await handler({ server: "srv0" })).structuredContent.routes[0];
+
+      expect(row.handlerTypes).toEqual(["encode"]);
+    });
+
+    it("yields a schema-valid structuredContent row for each non-object route, matching the text route count", async () => {
+      // The summary prints `Route N: <invalid>` for a non-object entry; the
+      // structured view must carry a row for the same index with the empty,
+      // schema-valid shape, or the real-transport outputSchema validation fails.
+      api.configGet.mockResolvedValue(
+        ok({
+          listen: [":443"],
+          routes: [null, "string-route", 42, { match: [], handle: [{ handler: "encode" }] }],
+        }),
+      );
+
+      const result = await handler({ server: "srv0" });
+      const rows = result.structuredContent.routes;
+
+      expect(rows).toEqual([
+        { index: 0, id: null, group: null, match: "", upstreams: [], handlerTypes: [], terminal: false },
+        { index: 1, id: null, group: null, match: "", upstreams: [], handlerTypes: [], terminal: false },
+        { index: 2, id: null, group: null, match: "", upstreams: [], handlerTypes: [], terminal: false },
+        { index: 3, id: null, group: null, match: "", upstreams: [], handlerTypes: ["encode"], terminal: false },
+      ]);
+      const summary = result.content[0].text as string;
+      expect(summary).toContain("Route 0: <invalid>");
+      expect(summary).toContain("Route 1: <invalid>");
+      expect(summary).toContain("Route 2: <invalid>");
+      expect(summary).toContain("Route 3:  → encode");
+      expect((summary.match(/Route \d+:/g) ?? []).length).toBe(rows.length);
+    });
   });
 
   describe("caddy_remove_route", () => {
@@ -1202,6 +1572,10 @@ describe("tool handler behavior", () => {
       // `.../routes/1`, so a DELETE straight after it went out with no If-Match
       // and a concurrent reorder removed whichever route had moved into slot 1.
       // The per-index GET must be the LAST read before the DELETE, at the SAME path.
+      //
+      // Since the snapshot change there is also a leading `GET ""` (the whole
+      // config, taken before anything is removed). It reads a DIFFERENT path, so
+      // it cannot disturb the per-index ETag the DELETE depends on.
       const routes = [
         { "@id": "a", handle: [{ handler: "static_response" }] },
         { "@id": "b", handle: [{ handler: "file_server" }] },
@@ -1209,6 +1583,7 @@ describe("tool handler behavior", () => {
       const order: string[] = [];
       api.configGet.mockImplementation(async (path: string) => {
         order.push(`GET ${path}`);
+        if (path === "") return ok({ apps: { http: {} } });
         return path.endsWith("/routes") ? ok(routes) : ok({ handle: [{ handler: "file_server" }], "@id": "b" });
       });
       api.configDelete.mockImplementation(async (path: string) => {
@@ -1221,6 +1596,7 @@ describe("tool handler behavior", () => {
       expect(result.isError).toBeFalsy();
       // Key order differs between the two reads; that is still the same route.
       expect(order).toEqual([
+        "GET ",
         "GET apps/http/servers/prod.1/routes",
         "GET apps/http/servers/prod.1/routes/1",
         "DELETE apps/http/servers/prod.1/routes/1",
@@ -1230,14 +1606,17 @@ describe("tool handler behavior", () => {
     it("by index, refuses when the slot no longer holds the route the list read showed", async () => {
       // Something inserted or reordered between the two reads: deleting now
       // would remove a route the caller never saw at that index.
-      api.configGet.mockImplementation(async (path: string) =>
-        path.endsWith("/routes")
+      api.configGet.mockImplementation(async (path: string) => {
+        // A snapshotable prior config, so the empty-ring assertion below is
+        // meaningful: the refusal must leave the ring untouched.
+        if (path === "") return ok({ apps: { http: {} } });
+        return path.endsWith("/routes")
           ? ok([
               { "@id": "a", handle: [] },
               { "@id": "b", handle: [] },
             ])
-          : ok({ "@id": "inserted", handle: [] }),
-      );
+          : ok({ "@id": "inserted", handle: [] });
+      });
 
       const result = await handler({ index: 1, server: "srv0", confirm: true });
 
@@ -1245,18 +1624,21 @@ describe("tool handler behavior", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("changed while this call was running");
       expect(result.content[0].text).toContain("nothing was removed");
+      expect(listSnapshots()).toHaveLength(0);
     });
 
     it("by index, surfaces a failing per-route read without deleting", async () => {
-      api.configGet.mockImplementation(async (path: string) =>
-        path.endsWith("/routes") ? ok([{ handle: [] }]) : err(0, "Cannot connect to Caddy admin API"),
-      );
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return ok({ apps: { http: {} } });
+        return path.endsWith("/routes") ? ok([{ handle: [] }]) : err(0, "Cannot connect to Caddy admin API");
+      });
 
       const result = await handler({ index: 0, server: "srv0", confirm: true });
 
       expect(api.configDelete).not.toHaveBeenCalled();
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("Cannot connect");
+      expect(listSnapshots()).toHaveLength(0);
     });
 
     it("errors for a missing target even without confirm, before naming an undefined route", async () => {
@@ -1281,6 +1663,308 @@ describe("tool handler behavior", () => {
       // Nothing may be read or deleted before the caller confirms.
       expect(api.configGet).not.toHaveBeenCalled();
       expect(api.configDelete).not.toHaveBeenCalled();
+    });
+
+    // ─── the pre-removal snapshot ─────────────────────────────────────────
+
+    it("saves a whole-config snapshot before a successful @id removal and says so", async () => {
+      // A delete is the one destructive route operation with no undo otherwise:
+      // the ring used to capture only whole-config changes, so removing a route
+      // was a permanent step. The snapshot holds the config read BEFORE the
+      // removal, and the reply names the exact revert call.
+      const prior = { apps: { http: { servers: { srv0: { listen: [":443"], routes: [{ "@id": "api-v2" }] } } } } };
+      api.configGet.mockResolvedValue(ok(prior));
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "api-v2", match: [], handle: [] }));
+      api.configByIdDelete.mockResolvedValue(ok({}));
+
+      const result = await handler({ id: "api-v2", confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('Route @id="api-v2" removed.');
+      expect(result.content[0].text).toContain("saved as snapshot [0] (trigger=caddy_remove_route)");
+      expect(result.content[0].text).toContain('caddy_revert { action: "apply", index: 0, confirm: true }');
+      const ring = listSnapshots();
+      expect(ring).toHaveLength(1);
+      expect(ring[0].trigger).toBe("caddy_remove_route");
+      expect(ring[0].config).toEqual(prior);
+      // The whole-config read is the ROOT, before the @id guard read.
+      expect(api.configGet).toHaveBeenCalledWith("");
+    });
+
+    it("saves a whole-config snapshot before a successful index removal and says so", async () => {
+      const prior = { apps: { http: { servers: { srv0: { routes: [{ handle: [{ handler: "encode" }] }] } } } } };
+      const routes = [{ handle: [{ handler: "encode" }] }];
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return ok(prior);
+        return path.endsWith("/routes") ? ok(routes) : ok(routes[0]);
+      });
+      api.configDelete.mockResolvedValue(ok({}));
+
+      const result = await handler({ index: 0, server: "srv0", confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('Route 0 removed from server "srv0".');
+      expect(result.content[0].text).toContain("saved as snapshot [0] (trigger=caddy_remove_route)");
+      expect(listSnapshots()).toHaveLength(1);
+      expect(listSnapshots()[0].config).toEqual(prior);
+    });
+
+    it("coalesces consecutive removals into ONE snapshot holding the pre-burst config", async () => {
+      // A burst of removals is one operator action (clearing out a site's
+      // routes). Pushing a snapshot per removal would fill the 10-deep ring and
+      // evict the whole-config rollback targets (caddy_load, root writes). The
+      // FIRST removal stores the config; every later one finds snapshot [0]
+      // already a caddy_remove_route snapshot and stores nothing, so index 0
+      // restores the state before the burst.
+      const beforeFirst = { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "b" }] } } } } };
+      const beforeSecond = { apps: { http: { servers: { srv0: { routes: [{ "@id": "b" }] } } } } };
+      const routes = [
+        { "@id": "a", handle: [] },
+        { "@id": "b", handle: [] },
+      ];
+      let call = 0;
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return ok(call++ === 0 ? beforeFirst : beforeSecond);
+        return path.endsWith("/routes") ? ok(routes) : ok(routes[Number(path.split("/").pop())]);
+      });
+      api.configDelete.mockResolvedValue(ok({}));
+
+      const first = await handler({ index: 0, server: "srv0", confirm: true });
+      expect(first.content[0].text).toContain("saved as snapshot [0]");
+      expect(listSnapshots()).toHaveLength(1);
+
+      const second = await handler({ index: 0, server: "srv0", confirm: true });
+      const text = second.content[0].text;
+      expect(text).toContain('Route 0 removed from server "srv0".');
+      expect(text).toContain("already holds the config from before this run of route removals as snapshot [0]");
+      expect(text).toContain("restores it together with every route removed since");
+      expect(text).not.toContain("saved as snapshot [0]");
+
+      // Still ONE slot, and it is the config from BEFORE the first removal.
+      const ring = listSnapshots();
+      expect(ring).toHaveLength(1);
+      expect(ring[0].config).toEqual(beforeFirst);
+    });
+
+    it("keeps coalescing a burst past the second removal (anchor moves with each coalesced write)", async () => {
+      // Regression: the anchor used to move only when a snapshot was SAVED, so
+      // removal 2 coalesced but removal 2's own write bumped the counter, and
+      // removal 3 saw a mismatch and pushed a second snapshot.
+      const before = {
+        apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "b" }, { "@id": "c" }] } } } },
+      };
+      const routes = [
+        { "@id": "a", handle: [] },
+        { "@id": "b", handle: [] },
+        { "@id": "c", handle: [] },
+      ];
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return ok(before);
+        return path.endsWith("/routes") ? ok(routes) : ok(routes[Number(path.split("/").pop())]);
+      });
+      const { noteConfigWrite } = await import("../configwrites.js");
+      // By @id: the handler reads the route first to confirm it is route-shaped.
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "x", match: [], handle: [] }));
+      api.configByIdDelete.mockImplementation(async () => {
+        noteConfigWrite(); // what the real api layer does on a 2xx write
+        return ok({});
+      });
+
+      const one = await handler({ id: "a", confirm: true });
+      expect(one.content[0].text).toContain("saved as snapshot [0]");
+      const two = await handler({ id: "b", confirm: true });
+      expect(two.content[0].text).toContain("already holds the config from before this run");
+      const three = await handler({ id: "c", confirm: true });
+      expect(three.content[0].text).toContain("already holds the config from before this run");
+      expect(listSnapshots()).toHaveLength(1);
+      expect(listSnapshots()[0].config).toEqual(before);
+    });
+
+    it("does NOT coalesce when another config write landed between two removals", async () => {
+      // A leaf write (caddy_add_route, caddy_reverse_proxy, caddy_config_set at
+      // a path, caddy_tls set_*) pushes no snapshot, so snapshot [0] would still
+      // carry trigger=caddy_remove_route. Coalescing onto it would make apply
+      // undo that intervening write too -- so the second removal pushes its own.
+      const { noteConfigWrite } = await import("../configwrites.js");
+      const beforeFirst = { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "b" }] } } } } };
+      const beforeSecond = { apps: { http: { servers: { srv0: { routes: [{ "@id": "b" }, { "@id": "c" }] } } } } };
+      const routes = [
+        { "@id": "a", handle: [] },
+        { "@id": "b", handle: [] },
+      ];
+      let call = 0;
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return ok(call++ === 0 ? beforeFirst : beforeSecond);
+        return path.endsWith("/routes") ? ok(routes) : ok(routes[Number(path.split("/").pop())]);
+      });
+      api.configDelete.mockResolvedValue(ok({}));
+
+      const first = await handler({ index: 0, server: "srv0", confirm: true });
+      expect(first.content[0].text).toContain("saved as snapshot [0]");
+      // api is mocked here, so the test notes the write the real api layer would.
+      noteConfigWrite();
+
+      const second = await handler({ index: 0, server: "srv0", confirm: true });
+      expect(second.content[0].text).toContain("saved as snapshot [0]");
+      const ring = listSnapshots();
+      expect(ring).toHaveLength(2);
+      expect(ring[0].config).toEqual(beforeSecond);
+      expect(ring[1].config).toEqual(beforeFirst);
+    });
+
+    it("does NOT coalesce into a snapshot whose trigger is something else", async () => {
+      // Only a previous caddy_remove_route snapshot is the same burst. A
+      // caddy_load / root-write snapshot at index 0 must not be mistaken for it:
+      // that one holds the config from before a whole-config change, which is a
+      // DIFFERENT state, and the removal has to push its own.
+      saveSnapshot({ apps: {} }, "caddy_load");
+      const prior = { apps: { http: { servers: { srv0: { routes: [{ handle: [] }] } } } } };
+      api.configGet.mockResolvedValue(ok(prior));
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "r", handle: [] }));
+      api.configByIdDelete.mockResolvedValue(ok({}));
+
+      const result = await handler({ id: "r", confirm: true });
+
+      expect(result.content[0].text).toContain("saved as snapshot [0]");
+      expect(listSnapshots()).toHaveLength(2);
+      expect(listSnapshots()[0].trigger).toBe("caddy_remove_route");
+      expect(listSnapshots()[0].config).toEqual(prior);
+    });
+
+    it("stores no snapshot on a plain delete failure", async () => {
+      // A plain failure (not outcomeUnknown) changed nothing server-side, so a
+      // snapshot for it would only push an older rollback target one slot deeper.
+      api.configGet.mockResolvedValue(ok({ apps: { http: {} } }));
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "doomed", match: [], handle: [] }));
+      api.configByIdDelete.mockResolvedValue(err(500, "id-delete-failed"));
+
+      const result = await handler({ id: "doomed", confirm: true });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("id-delete-failed");
+      expect(result.content[0].text).not.toContain("snapshot");
+      expect(result.content[0].text).not.toContain("If the removal applied");
+      expect(listSnapshots()).toHaveLength(0);
+    });
+
+    it("keeps the snapshot on outcomeUnknown and hedges the error with 'If the removal applied'", async () => {
+      // A timed-out config change is never replayed and Caddy goes on applying
+      // it, so the removal may have landed: the prior config has to be kept, the
+      // same rule keepPriorConfig follows for a timed-out whole-config change.
+      const prior = { apps: { http: { servers: { srv0: { routes: [{ "@id": "slow" }] } } } } };
+      api.configGet.mockResolvedValue(ok(prior));
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "slow", match: [], handle: [] }));
+      api.configByIdDelete.mockResolvedValue({
+        ok: false,
+        status: 0,
+        outcomeUnknown: true,
+        error: "Request timed out after 55000ms -- the outcome is unknown: Caddy may still be applying this change.",
+      } as ApiResponse);
+
+      const result = await handler({ id: "slow", confirm: true });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("outcome is unknown");
+      expect(result.content[0].text).toContain("If the removal applied: The prior config was saved as snapshot [0]");
+      expect(listSnapshots()).toHaveLength(1);
+      expect(listSnapshots()[0].config).toEqual(prior);
+    });
+
+    it("coalesces on a timed-out removal too when snapshot [0] is already a removal snapshot", async () => {
+      // Drive the first removal for real: it both seeds snapshot [0] with a
+      // caddy_remove_route trigger AND moves the write-count anchor past its
+      // own write, which is what the second removal's coalescing check reads.
+      const before = { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "slow" }] } } } } };
+      api.configGet.mockResolvedValue(ok(before));
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "slow", match: [], handle: [] }));
+      api.configByIdDelete.mockResolvedValueOnce(ok({}));
+      const first = await handler({ id: "a", confirm: true });
+      expect(first.content[0].text).toContain("saved as snapshot [0]");
+      expect(listSnapshots()).toHaveLength(1);
+
+      api.configByIdDelete.mockResolvedValue({
+        ok: false,
+        status: 0,
+        outcomeUnknown: true,
+        error: "timed out",
+      } as ApiResponse);
+
+      const result = await handler({ id: "slow", confirm: true });
+
+      expect(result.content[0].text).toContain("If the removal applied:");
+      expect(result.content[0].text).toContain("already holds the config from before this run of route removals");
+      expect(listSnapshots()).toHaveLength(1);
+    });
+
+    it("warns that no snapshot was captured when the pre-removal config read fails", async () => {
+      // The pre-read is best-effort: a transient read failure must not block the
+      // removal the caller confirmed, but the reply has to say the removal is
+      // not undoable through the ring -- and must not blame an empty config.
+      const routes = [{ "@id": "api-v2", handle: [] }];
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return err(0, "Cannot connect to Caddy admin API");
+        return path.endsWith("/routes") ? ok(routes) : ok(routes[0]);
+      });
+      api.configDelete.mockResolvedValue(ok({}));
+
+      const result = await handler({ index: 0, server: "srv0", confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('Route 0 removed from server "srv0".');
+      expect(result.content[0].text).toContain("could not be read before the removal");
+      expect(result.content[0].text).toContain("cannot be undone with caddy_revert");
+      expect(result.content[0].text).not.toContain("empty or not a JSON object");
+      expect(listSnapshots()).toHaveLength(0);
+    });
+
+    it("warns 'empty or not a JSON object' when the prior config is null", async () => {
+      // Caddy answers a config-less instance with a literal `null` at HTTP 200,
+      // which isSnapshotableConfig refuses (it could never be replayed through
+      // /load). The read SUCCEEDED, so the wording must not call it a failure.
+      const routes = [{ handle: [] }];
+      api.configGet.mockImplementation(async (path: string) => {
+        if (path === "") return ok(null);
+        return path.endsWith("/routes") ? ok(routes) : ok(routes[0]);
+      });
+      api.configDelete.mockResolvedValue(ok({}));
+
+      const result = await handler({ index: 0, server: "srv0", confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain("empty or not a JSON object");
+      expect(result.content[0].text).not.toContain("could not be read");
+      expect(listSnapshots()).toHaveLength(0);
+    });
+
+    it("does nothing -- no reads, no snapshot -- when confirm=false", async () => {
+      const result = await handler({ id: "api-v2", confirm: false });
+
+      expect(result.isError).toBe(true);
+      expect(api.configGet).not.toHaveBeenCalled();
+      expect(api.configByIdGet).not.toHaveBeenCalled();
+      expect(api.configByIdDelete).not.toHaveBeenCalled();
+      expect(listSnapshots()).toHaveLength(0);
+    });
+
+    it("does nothing when neither id nor index is given, even with confirm", async () => {
+      const result = await handler({ confirm: true });
+
+      expect(result.isError).toBe(true);
+      expect(api.configGet).not.toHaveBeenCalled();
+      expect(listSnapshots()).toHaveLength(0);
+    });
+
+    it("stores no snapshot when the @id resolves to a non-route object (refused, nothing deleted)", async () => {
+      // The refusal happens after the pre-read, so the prior config IS in hand --
+      // but no removal happened, so the ring must gain nothing.
+      api.configGet.mockResolvedValue(ok({ apps: { http: {} } }));
+      api.configByIdGet.mockResolvedValue(ok({ "@id": "tls-issuer", module: "acme" }));
+
+      const result = await handler({ id: "tls-issuer", confirm: true });
+
+      expect(result.isError).toBe(true);
+      expect(api.configByIdDelete).not.toHaveBeenCalled();
+      expect(listSnapshots()).toHaveLength(0);
     });
   });
 
@@ -1559,14 +2243,6 @@ describe("tool handler behavior", () => {
       expect(text).toContain("expr(...)");
       expect(text).toContain("client_ip=[...]");
       expect(text).toContain("remote_ip=[...]");
-    });
-
-    it("renders a matcher object with no recognized keys as catch-all", async () => {
-      api.configGet.mockResolvedValue(
-        ok({ listen: [":443"], routes: [{ match: [{}], handle: [{ handler: "encode" }] }] }),
-      );
-
-      expect((await handler({ server: "srv0" })).content[0].text).toContain("catch-all");
     });
 
     it("renders authentication, error, encode, and headers handlers", async () => {

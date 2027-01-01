@@ -3,7 +3,9 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { ApiResponse } from "../api.js";
 import * as api from "../api.js";
+import { summarizeConfigDiff } from "../configdiff.js";
 import { errorMessage, formatResult } from "../format.js";
+import { isReadOnly, readOnlyActionRefusal, readOnlyToolRefusal } from "../readonly.js";
 import { getSnapshot, isSnapshotableConfig, listSnapshots, saveSnapshot } from "../snapshots.js";
 import { NAME_PATTERN } from "./routes.js";
 
@@ -155,6 +157,30 @@ function unreadPriorRevertAdminNote(value: unknown): string {
     "If it did, and that was not Caddy's default admin address, the endpoint has moved back to the default " +
     `(localhost:2019, unless $CADDY_ADMIN is set in Caddy's environment) and ${adminUrlTail()}`
   );
+}
+
+/**
+ * What a successful `caddy_revert apply` adds about the change it just made:
+ * the same structural summary `action: "diff"` would have shown before the
+ * revert, computed from the config read just before the load and the snapshot
+ * applied. Empty in exactly the cases where there is nothing trustworthy to
+ * compare:
+ *
+ * - the pre-revert read failed (`!current.ok`), so the "before" side is
+ *   unknown -- the success message already warns that the replaced config went
+ *   unrecorded, and a summary built from nothing would be fiction;
+ * - the read returned a non-object body (Caddy's literal `null` on a
+ *   config-less instance), which `isSnapshotableConfig` rejects, and which the
+ *   summary's top-level-type line would only dress up as a diff.
+ *
+ * A config that deep-equals the snapshot is still reported, as one plain
+ * "none" line rather than an empty block after the lead.
+ */
+function revertDiffNote(current: ApiResponse, target: unknown): string {
+  if (!current.ok || !isSnapshotableConfig(current.data)) return "";
+  const { summary, identical } = summarizeConfigDiff(current.data, target);
+  if (identical) return `\n\nChanges this revert makes: none -- ${summary}`;
+  return `\n\nChanges this revert makes:\n${summary}`;
 }
 
 /**
@@ -495,6 +521,9 @@ export function registerConfigTools(server: McpServer) {
         { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ path, value, mode, confirm }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal("caddy_config_set", "It writes config at a path.");
+      }
       // z.any() accepts an omitted value, which would go out as a bodiless
       // write: Caddy's raw decode error at a leaf, and at the root (with
       // confirm) a whole-config write that runs anyway. Same guard as
@@ -559,6 +588,9 @@ export function registerConfigTools(server: McpServer) {
         { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ path, confirm }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal("caddy_config_delete", "It deletes config at a path.");
+      }
       // A root path is a different operation wearing the same tool: Caddy deletes
       // the "config" key itself, marshals the result to null and runs it, which
       // unloads every app AND drops the admin block -- the admin endpoint then
@@ -615,6 +647,9 @@ export function registerConfigTools(server: McpServer) {
         { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     async ({ config, format, confirm }) => {
+      if (isReadOnly()) {
+        return readOnlyToolRefusal("caddy_load", "It replaces the entire running configuration.");
+      }
       // A Caddyfile is text. An object with format 'caddyfile' would go out as
       // "[object Object]" under text/caddyfile -- or, serialized, as JSON Caddy
       // then tries to parse as a Caddyfile -- and fail inside Caddy with an
@@ -710,25 +745,32 @@ export function registerConfigTools(server: McpServer) {
       title: "Revert Caddy config",
       description:
         "Config snapshot ring (last 10) for rollback. Auto-captured before caddy_load; before caddy_config_delete/caddy_config_set at the config root; " +
-        "and before caddy_config_by_id set/delete resolving to the root with no subpath; nothing else is snapshotted. " +
+        "before caddy_config_by_id set/delete resolving to the root with no subpath; and before caddy_remove_route (one snapshot per consecutive run of removals). " +
+        "Nothing else is snapshotted: other config paths and route additions/edits are not. " +
         "In memory by default (LOST on server restart) -- set CADDY_MCP_SNAPSHOT_DIR to persist (they hold full configs). " +
-        "Actions: 'list' (timestamps), 'save' (capture now), 'apply' (restore; confirm=true). " +
+        "Actions: 'list' (timestamps), 'save' (capture now), 'diff' (preview what applying a snapshot would change, no confirm needed), 'apply' (restore; confirm=true). " +
         "A successful 'apply' snapshots the replaced config as new [0] (older snapshots shift down one index), so index 0 straight afterwards UNDOES the revert; re-read 'list' before applying any other index. " +
         "If the pre-change read fails, the change is refused -- except 'apply', which still reverts and reports the replaced config went unrecorded.",
       inputSchema: {
-        action: z.enum(["list", "save", "apply"]).describe("Action to perform"),
+        action: z.enum(["list", "save", "diff", "apply"]).describe("Action to perform"),
         index: z
           .number()
           .int()
           .nonnegative()
           .optional()
           .default(0)
-          .describe("Snapshot index for 'apply' (0 = most recent, default)"),
+          .describe("Snapshot index for 'diff' and 'apply' (0 = most recent, default)"),
         confirm: z.boolean().optional().default(false).describe("Must be true to actually apply a snapshot (safety)"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ action, index, confirm }) => {
+      // 'list' and 'diff' touch nothing in Caddy and are allowed in read-only
+      // mode; 'save' reads the config into the snapshot ring and 'apply' loads a
+      // snapshot, so both are refused before any request is sent.
+      if (isReadOnly() && action !== "list" && action !== "diff") {
+        return readOnlyActionRefusal("caddy_revert", action, ["list", "diff"]);
+      }
       if (action === "list") {
         const snaps = listSnapshots();
         if (snaps.length === 0) {
@@ -757,6 +799,37 @@ export function registerConfigTools(server: McpServer) {
         }
         saveSnapshot(current.data, "manual");
         return { content: [{ type: "text" as const, text: "Snapshot saved." }] };
+      }
+      if (action === "diff") {
+        // Read-only preview: handled BEFORE the confirm gate, because nothing is
+        // written and there is nothing to confirm. It reads the running config and
+        // the chosen snapshot and calls nothing else -- no loadConfig, no
+        // saveSnapshot -- so merely asking what a revert would do never moves the
+        // ring (an apply pushes a roll-forward snapshot and shifts every index).
+        const current = await api.configGet();
+        if (!current.ok) return formatResult(current);
+        const snap = getSnapshot(index);
+        if (!snap) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text" as const,
+                text: `Error: no snapshot at index ${index}. Use action='list' to see available snapshots.`,
+              },
+            ],
+          };
+        }
+        const { summary } = summarizeConfigDiff(current.data, snap.config);
+        const when = new Date(snap.timestamp).toISOString();
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Diff: running config -> snapshot [${index}] (${when}, trigger=${snap.trigger})\n\n${summary}`,
+            },
+          ],
+        };
       }
       // apply
       if (!confirm) {
@@ -863,7 +936,7 @@ export function registerConfigTools(server: McpServer) {
         content: [
           {
             type: "text" as const,
-            text: `Reverted to snapshot [${index}] (${when}, trigger=${snap.trigger}).${note}${adminNote}`,
+            text: `Reverted to snapshot [${index}] (${when}, trigger=${snap.trigger}).${note}${adminNote}${revertDiffNote(current, snap.config)}`,
           },
         ],
       };
@@ -914,6 +987,9 @@ export function registerConfigTools(server: McpServer) {
         { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async ({ id, action, value, subpath, mode, confirm }) => {
+      if (isReadOnly() && action !== "get") {
+        return readOnlyActionRefusal("caddy_config_by_id", action, ["get"]);
+      }
       if (action === "get") {
         return formatResult(await api.configByIdGet(id, subpath));
       }

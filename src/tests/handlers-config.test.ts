@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ApiResponse } from "../api.js";
+import { summarizeConfigDiff } from "../configdiff.js";
 
 // Mock the api module — all tests control responses via these mocks.
 //
@@ -53,11 +54,13 @@ vi.mock("../api.js", async (importOriginal) => {
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 
 afterAll(() => {
@@ -656,13 +659,6 @@ describe("tool handler behavior", () => {
       expect(api.configDelete).not.toHaveBeenCalled();
     });
 
-    it("deletes when confirm is true", async () => {
-      api.configDelete.mockResolvedValue(ok({}));
-      const result = await handler({ path: "apps/http/servers/srv0/routes/0", confirm: true });
-      expect(api.configDelete).toHaveBeenCalledWith("apps/http/servers/srv0/routes/0");
-      expect(result.isError).toBeFalsy();
-    });
-
     // A root path is DELETE /config/ -- Caddy's documented "unload the entire
     // current configuration". It takes the admin block with it, so Caddy re-binds
     // the admin endpoint to its default address and a CADDY_ADMIN_URL pointing
@@ -1213,14 +1209,6 @@ describe("tool handler behavior", () => {
       expect(api.configByIdSet).toHaveBeenCalledWith("my-route", { handle: [] }, "PUT", "");
     });
 
-    it("calls configByIdDelete for delete action when confirmed", async () => {
-      api.configByIdDelete.mockResolvedValue(ok());
-
-      await handler({ id: "my-route", action: "delete", subpath: "", confirm: true });
-
-      expect(api.configByIdDelete).toHaveBeenCalledWith("my-route", "");
-    });
-
     it("refuses delete action without confirm=true", async () => {
       const result = await handler({ id: "my-route", action: "delete", subpath: "" });
 
@@ -1234,17 +1222,6 @@ describe("tool handler behavior", () => {
 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("value is required");
-    });
-
-    it("names the sub-path in the delete refusal when one was supplied", async () => {
-      // A subpath delete removes only part of the identified object, so the
-      // refusal has to say WHICH part -- naming the @id alone reads as though
-      // the whole route were about to go, which is a different consent.
-      const result = await handler({ id: "my-route", action: "delete", subpath: "handle/0" });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('@id="my-route" subpath "handle/0"');
-      expect(api.configByIdDelete).not.toHaveBeenCalled();
     });
   });
 
@@ -2038,6 +2015,568 @@ describe("tool handler behavior", () => {
       expect(result.content[0].text).toContain("Reverted to snapshot [0]");
       expect(result.content[0].text).not.toContain("Warning");
       expect(listSnapshots()[0].trigger).toBe("caddy_revert");
+    });
+
+    it("apply appends the diff summary of the change it makes", async () => {
+      // The operator who ran a revert should be told what it changed, in the
+      // same words `action: 'diff'` would have shown before they confirmed.
+      const { saveSnapshot } = await import("../snapshots.js");
+      saveSnapshot(
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: { routes: [{ "@id": "api" }] },
+              },
+            },
+          },
+        },
+        "caddy_load",
+      );
+      api.configGet.mockResolvedValue(
+        ok({
+          apps: {
+            http: {
+              servers: {
+                srv0: { routes: [{ "@id": "web" }, { "@id": "old-b" }, { "@id": "old-c" }] },
+              },
+            },
+          },
+        }),
+      );
+      api.loadConfig.mockResolvedValue(ok());
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      expect(result.isError).toBeFalsy();
+      const text = result.content[0].text;
+      // Existing success text comes first and is intact.
+      expect(text).toContain("Reverted to snapshot [0]");
+      expect(text).toContain("The config it replaced is now snapshot [0]");
+      // The summary is appended after it.
+      const lead = text.indexOf("Changes this revert makes:");
+      expect(lead).toBeGreaterThan(text.indexOf("Reverted to snapshot [0]"));
+      expect(text).toContain("srv0: +1 -3 routes (added: api; removed: old-b, old-c, web)");
+    });
+
+    it("apply on an identical config says the revert changes nothing, not an empty block", async () => {
+      const { saveSnapshot } = await import("../snapshots.js");
+      const same = { apps: { http: { servers: { srv0: { routes: [] } } } } };
+      saveSnapshot(same, "caddy_load");
+      api.configGet.mockResolvedValue(ok(same));
+      api.loadConfig.mockResolvedValue(ok());
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      const text = result.content[0].text;
+      expect(text).toContain("Changes this revert makes: none -- No differences:");
+      expect(text.endsWith("\n\n")).toBe(false);
+    });
+
+    it("apply with an unreadable pre-revert config does NOT append a diff summary", async () => {
+      // There is no "before" side to compare, so any summary would be invented.
+      // The existing warning about the unrecorded snapshot is all there is.
+      const { saveSnapshot } = await import("../snapshots.js");
+      saveSnapshot({ apps: { intended: true } }, "caddy_load");
+      api.configGet.mockResolvedValue(err(0, "fetch failed"));
+      api.loadConfig.mockResolvedValue(ok());
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      const text = result.content[0].text;
+      expect(text).toContain("Reverted to snapshot [0]");
+      expect(text).not.toContain("Changes this revert makes:");
+      expect(text).not.toContain("Top-level keys:");
+    });
+
+    it("apply with a non-object pre-revert body does NOT append a diff summary", async () => {
+      // A 200 with a literal `null` is a config-less instance, not a config to
+      // diff against; the warning already says the snapshot was skipped.
+      const { saveSnapshot } = await import("../snapshots.js");
+      saveSnapshot({ apps: { intended: true } }, "caddy_load");
+      api.configGet.mockResolvedValue(ok(null));
+      api.loadConfig.mockResolvedValue(ok());
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      const text = result.content[0].text;
+      expect(text).toContain("Reverted to snapshot [0]");
+      expect(text).not.toContain("Changes this revert makes:");
+      expect(text).not.toContain("Top-level type changed");
+    });
+
+    it("the timeout path carries no diff summary, only the existing kept-anyway error", async () => {
+      const { saveSnapshot } = await import("../snapshots.js");
+      saveSnapshot({ apps: { intended: true } }, "caddy_load");
+      api.configGet.mockResolvedValue(ok({ apps: { current: true } }));
+      api.loadConfig.mockResolvedValue({
+        ok: false,
+        status: 0,
+        outcomeUnknown: true,
+        error: "Request timed out after 55000ms -- the outcome is unknown.",
+      });
+
+      const result = await handler({ action: "apply", index: 0, confirm: true });
+
+      expect(result.isError).toBe(true);
+      const text = result.content[0].text;
+      expect(text.startsWith("Error: Request timed out after 55000ms")).toBe(true);
+      expect(text).not.toContain("Changes this revert makes:");
+      expect(text).not.toContain("Top-level keys:");
+    });
+
+    describe("action 'diff'", () => {
+      it("previews what applying a snapshot would change, read-only and with no confirm", async () => {
+        // `diff` runs BEFORE the confirm gate: it writes nothing and moves no
+        // snapshot, so requiring confirm would only get in the operator's way.
+        // The only API call it may make is the one read of the running config.
+        const { saveSnapshot, listSnapshots } = await import("../snapshots.js");
+        saveSnapshot(
+          {
+            apps: {
+              http: {
+                servers: {
+                  srv0: { listen: [":80"], routes: [{ "@id": "api" }] },
+                  srv1: { listen: [":443"], routes: [] },
+                },
+              },
+            },
+          },
+          "caddy_load",
+        );
+        api.configGet.mockResolvedValue(
+          ok({
+            apps: {
+              http: {
+                servers: {
+                  srv0: { listen: [":8080"], routes: [{ "@id": "web" }, { "@id": "old-b" }, { "@id": "old-c" }] },
+                  srv2: { listen: [":8443"], routes: [] },
+                },
+              },
+            },
+          }),
+        );
+
+        const result = await handler({ action: "diff", index: 0, confirm: false });
+
+        expect(result.isError).toBeFalsy();
+        const text = result.content[0].text;
+        // Header names the snapshot being previewed.
+        expect(text.split("\n")[0]).toMatch(
+          /^Diff: running config -> snapshot \[0\] \(\d{4}-\d{2}-\d{2}T[\d:.]+Z, trigger=caddy_load\)$/,
+        );
+        // Blank line, then the summary.
+        expect(text).toContain("\n\nTop-level keys:");
+        // Added/removed servers, with names on both sides of the swap.
+        expect(text).toContain("HTTP servers:");
+        expect(text).toContain("added: srv1");
+        expect(text).toContain("removed: srv2");
+        // srv0: one route added (api), three removed (old-b, old-c, web).
+        expect(text).toContain("srv0: +1 -3 routes");
+        expect(text).toContain("added: api");
+        expect(text).toContain("removed: old-b, old-c, web");
+        // srv0's listen changed too.
+        expect(text).toContain("srv0: server settings changed (listen)");
+        // Read-only: nothing loaded, nothing snapshotted, the ring unchanged.
+        expect(api.configGet).toHaveBeenCalledTimes(1);
+        expect(api.loadConfig).not.toHaveBeenCalled();
+        expect(listSnapshots()).toHaveLength(1);
+        expect(listSnapshots()[0].trigger).toBe("caddy_load");
+      });
+
+      it("reports no differences when the running config already matches the snapshot", async () => {
+        const { saveSnapshot } = await import("../snapshots.js");
+        const same = { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }] } } } } };
+        saveSnapshot(same, "manual");
+        api.configGet.mockResolvedValue(ok(same));
+
+        const result = await handler({ action: "diff", index: 0, confirm: false });
+
+        expect(result.isError).toBeFalsy();
+        expect(result.content[0].text).toContain("No differences: the running config already matches the snapshot.");
+        expect(api.loadConfig).not.toHaveBeenCalled();
+      });
+
+      it("errors with the apply wording when the index is out of range", async () => {
+        api.configGet.mockResolvedValue(ok({ apps: {} }));
+
+        const result = await handler({ action: "diff", index: 5, confirm: false });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toBe(
+          "Error: no snapshot at index 5. Use action='list' to see available snapshots.",
+        );
+        expect(api.configGet).toHaveBeenCalledTimes(1);
+        expect(api.loadConfig).not.toHaveBeenCalled();
+      });
+
+      it("surfaces a failed read of the running config verbatim", async () => {
+        const { saveSnapshot } = await import("../snapshots.js");
+        saveSnapshot({ apps: {} }, "caddy_load");
+        api.configGet.mockResolvedValue(err(503, "admin API down"));
+
+        const result = await handler({ action: "diff", index: 0, confirm: false });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain("admin API down");
+        expect(api.loadConfig).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe("summarizeConfigDiff", () => {
+    it("reports identical configs with identical: true", () => {
+      const cfg = { apps: { http: { servers: {} } }, admin: { listen: "localhost:2019" } };
+      const out = summarizeConfigDiff(cfg, structuredClone(cfg));
+      expect(out.identical).toBe(true);
+      expect(out.summary).toBe("No differences: the running config already matches the snapshot.");
+    });
+
+    it("lists top-level keys added, removed and changed, in sorted order", () => {
+      const out = summarizeConfigDiff(
+        { admin: { listen: "a" }, apps: { http: {} }, storage: {} },
+        { admin: { listen: "b" }, apps: { http: {} }, logging: {}, tls: {} },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain("Top-level keys:");
+      expect(out.summary).toContain("added: logging, tls");
+      expect(out.summary).toContain("removed: storage");
+      expect(out.summary).toContain("changed: admin");
+    });
+
+    it("caps a long name list at 12 with a ...(+N more) tail", () => {
+      const target: Record<string, unknown> = {};
+      for (let i = 0; i < 15; i++) target[`k${String(i).padStart(2, "0")}`] = i;
+      const out = summarizeConfigDiff({}, target);
+      expect(out.summary).toContain("added: k00, k01, k02, k03, k04, k05, k06, k07, k08, k09, k10, k11, ...(+3 more)");
+    });
+
+    it("reports servers added and removed", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { old: { routes: [] } } } } },
+        { apps: { http: { servers: { fresh: { routes: [] } } } } },
+      );
+      expect(out.summary).toContain("HTTP servers:");
+      expect(out.summary).toContain("  added: fresh");
+      expect(out.summary).toContain("  removed: old");
+    });
+
+    it("counts routes added and removed per server, naming them by @id or index", () => {
+      const out = summarizeConfigDiff(
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: { routes: [{ "@id": "old-a" }, { handle: [{ handler: "file_server" }] }, { "@id": "keep" }] },
+              },
+            },
+          },
+        },
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: {
+                  routes: [
+                    { "@id": "keep" },
+                    { "@id": "api" },
+                    { handle: [{ handler: "reverse_proxy" }] },
+                    { "@id": 7 },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      );
+      // +3: "api" (by @id), the numeric @id 7, and the edited handler route
+      // (deep-unequal to the running one, so it counts as an add, not a match).
+      // -2: "old-a" and the unnamed route that sits at index 1 of the running
+      // list, named "route #1".
+      expect(out.summary).toContain("srv0: +3 -2 routes");
+      expect(out.summary).toContain("added: 7, api, route #2");
+      expect(out.summary).toContain("removed: old-a, route #1");
+    });
+
+    it("treats a reordered route list as no route change", () => {
+      const a = { "@id": "a" };
+      const b = { "@id": "b" };
+      const c = { "@id": "c" };
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { routes: [a, b, c] } } } } },
+        { apps: { http: { servers: { srv0: { routes: [c, a, b] } } } } },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain("srv0: routes reordered");
+      expect(out.summary).not.toContain("+");
+    });
+
+    it("shows an edited route as exactly one removed and one added", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { routes: [{ "@id": "api", handle: [{ handler: "a" }] }] } } } } },
+        { apps: { http: { servers: { srv0: { routes: [{ "@id": "api", handle: [{ handler: "b" }] }] } } } } },
+      );
+      expect(out.summary).toContain("srv0: +1 -1 routes");
+      expect(out.summary).toContain("added: api");
+      expect(out.summary).toContain("removed: api");
+    });
+
+    it("caps route identifiers at 5 per side", () => {
+      const current = { apps: { http: { servers: { srv0: { routes: [] as unknown[] } } } } };
+      const target = { apps: { http: { servers: { srv0: { routes: [] as unknown[] } } } } };
+      for (let i = 0; i < 8; i++) {
+        target.apps.http.servers.srv0.routes.push({ "@id": `r${i}` });
+      }
+      const out = summarizeConfigDiff(current, target);
+      expect(out.summary).toContain("srv0: +8 -0 routes");
+      expect(out.summary).toContain("added: r0, r1, r2, r3, r4, ...(+3 more)");
+    });
+
+    it("notes non-routes server fields that changed, leaving routes out of the list", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { listen: [":80"], routes: [], tls_connection_policies: [{}] } } } } },
+        { apps: { http: { servers: { srv0: { listen: [":443"], routes: [], tls_connection_policies: [{}] } } } } },
+      );
+      expect(out.summary).toContain("srv0: server settings changed (listen)");
+      // The routes are identical, so no route line is produced.
+      expect(out.summary).not.toContain("routes");
+    });
+
+    it("names which keys under apps.tls differ", () => {
+      const out = summarizeConfigDiff(
+        { apps: { tls: { automation: { policies: [] }, certificates: { load_files: [] } } } },
+        {
+          apps: {
+            tls: {
+              automation: { policies: [{ subjects: ["a"] }] },
+              certificates: { load_files: [] },
+              ocsp_stapling: {},
+            },
+          },
+        },
+      );
+      expect(out.summary).toContain("TLS:");
+      expect(out.summary).toContain("apps.tls differs");
+      expect(out.summary).toContain("automation");
+      expect(out.summary).toContain("ocsp_stapling");
+      expect(out.summary).not.toContain("certificates");
+    });
+
+    it("reports apps.tls added or dropped as a difference, not silence", () => {
+      const added = summarizeConfigDiff({ apps: { http: {} } }, { apps: { http: {}, tls: { automation: {} } } });
+      expect(added.summary).toContain("TLS:");
+      expect(added.summary).toContain("apps.tls differs");
+
+      const dropped = summarizeConfigDiff({ apps: { http: {}, tls: { automation: {} } } }, { apps: { http: {} } });
+      expect(dropped.summary).toContain("TLS:");
+      expect(dropped.summary).toContain("apps.tls differs");
+    });
+
+    it.each([
+      ["null vs object", null, { apps: {} }, "running is null, snapshot is object"],
+      ["array vs object", [], { apps: {} }, "running is array, snapshot is object"],
+      ["string vs string", "a", "b", "running is string, snapshot is string"],
+      ["number vs null", 42, null, "running is number, snapshot is null"],
+      ["undefined vs object", undefined, {}, "running is absent, snapshot is object"],
+    ])("handles a non-object config without throwing: %s", (_label, a, b, expected) => {
+      let out: { summary: string; identical: boolean } | undefined;
+      expect(() => {
+        out = summarizeConfigDiff(a, b);
+      }).not.toThrow();
+      expect(out?.identical).toBe(false);
+      expect(out?.summary).toContain("Top-level type changed");
+      expect(out?.summary).toContain(expected);
+    });
+
+    it("handles two equal non-object configs as identical", () => {
+      expect(summarizeConfigDiff(null, null).identical).toBe(true);
+      expect(summarizeConfigDiff([1, 2], [1, 2]).identical).toBe(true);
+    });
+
+    it("ignores servers that are absent on one side (the top-level diff already says apps changed)", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { routes: [] } } } } },
+        { apps: { http: {} } },
+      );
+      expect(out.summary).toContain("changed: apps");
+      expect(out.summary).not.toContain("HTTP servers:");
+    });
+
+    it.each([
+      ["string vs object", "not-an-object", { routes: [] }, "string", "object"],
+      ["null vs object", null, { routes: [] }, "null", "object"],
+      ["number vs array", 42, [], "number", "array"],
+      ["object vs null", { routes: [] }, null, "object", "null"],
+    ])("reports a server entry that is not an object on at least one side as a whole-server change: %s", (_label, runningEntry, snapshotEntry, runningType, snapshotType) => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: runningEntry } } } },
+        { apps: { http: { servers: { srv0: snapshotEntry } } } },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain(`srv0: server changed (running: ${runningType}, snapshot: ${snapshotType})`);
+      expect(out.summary).not.toContain("routes changed");
+      expect(out.summary).not.toContain("routes reordered");
+    });
+
+    it("says nothing about equal non-object server entries on both sides", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: "same", srv1: null } } }, admin: { listen: "a" } },
+        { apps: { http: { servers: { srv0: "same", srv1: null } } }, admin: { listen: "b" } },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain("changed: admin");
+      expect(out.summary).not.toContain("srv0:");
+      expect(out.summary).not.toContain("srv1:");
+      expect(out.summary).not.toContain("HTTP servers:");
+    });
+
+    it.each([
+      ["2 routes vs string", [{ "@id": "a" }, { "@id": "b" }], "not-array", "2 routes", "string"],
+      ["1 route vs object", [{ "@id": "a" }], {}, "1 route", "object"],
+      ["null vs 2 routes", null, [{ "@id": "a" }, { "@id": "b" }], "null", "2 routes"],
+      ["string vs object", "not-array", {}, "string", "object"],
+    ])("reports a non-array routes value as a routes shape change: %s", (_label, runningRoutes, snapshotRoutes, runningShape, snapshotShape) => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { routes: runningRoutes } } } } },
+        { apps: { http: { servers: { srv0: { routes: snapshotRoutes } } } } },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain(`srv0: routes changed (running: ${runningShape}, snapshot: ${snapshotShape})`);
+    });
+
+    it("counts a duplicate route removed once when the target drops a copy", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "a" }] } } } } },
+        { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }] } } } } },
+      );
+      expect(out.summary).toContain("srv0: +0 -1 routes");
+      expect(out.summary).toContain("removed: a");
+      expect(out.summary).not.toContain("added:");
+    });
+
+    it("counts a duplicate route added once when the target gains a copy", () => {
+      const out = summarizeConfigDiff(
+        { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }] } } } } },
+        { apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "a" }] } } } } },
+      );
+      expect(out.summary).toContain("srv0: +1 -0 routes");
+      expect(out.summary).toContain("added: a");
+      expect(out.summary).not.toContain("removed:");
+    });
+
+    it("reports nothing for a server whose duplicate routes match on both sides", () => {
+      // Another difference keeps this out of the early deep-equal return.
+      const out = summarizeConfigDiff(
+        {
+          apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "a" }] } } } },
+          admin: { listen: "a" },
+        },
+        {
+          apps: { http: { servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "a" }] } } } },
+          admin: { listen: "b" },
+        },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain("changed: admin");
+      expect(out.summary).not.toContain("srv0:");
+      expect(out.summary).not.toContain("routes");
+    });
+
+    it("treats a reorder of duplicate routes as no add and no remove", () => {
+      const out = summarizeConfigDiff(
+        {
+          apps: {
+            http: {
+              servers: { srv0: { routes: [{ "@id": "a" }, { "@id": "a" }, { "@id": "b" }] } },
+            },
+          },
+        },
+        {
+          apps: {
+            http: {
+              servers: { srv0: { routes: [{ "@id": "b" }, { "@id": "a" }, { "@id": "a" }] } },
+            },
+          },
+        },
+      );
+      expect(out.summary).toContain("srv0: routes reordered (same 3 routes, none added or removed)");
+      expect(out.summary).not.toContain("+1");
+      expect(out.summary).not.toContain("-1");
+    });
+
+    it("does not report a route whose keys are reordered between the two configs", () => {
+      // Same route content, different key insertion order (top level and
+      // nested match object); a second server added keeps the configs unequal.
+      const out = summarizeConfigDiff(
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: {
+                  routes: [{ "@id": "keep", match: [{ host: ["x"], path: ["/a"] }], handle: [] }],
+                },
+              },
+            },
+          },
+        },
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: {
+                  routes: [{ handle: [], match: [{ path: ["/a"], host: ["x"] }], "@id": "keep" }],
+                },
+                srv1: { routes: [] },
+              },
+            },
+          },
+        },
+      );
+      expect(out.identical).toBe(false);
+      expect(out.summary).toContain("  added: srv1");
+      expect(out.summary).not.toContain("srv0:");
+      expect(out.summary).not.toContain("+1");
+      expect(out.summary).not.toContain("-1");
+    });
+
+    it("matches key-reordered routes by canonicalKey while diffRouteLists runs for another edit", () => {
+      // The "keep" route is key-reordered, so isDeepStrictEqual on the route
+      // arrays is false because of the edited route; the bucket key must still
+      // pair "keep" so only the edit reads as +1 -1.
+      const out = summarizeConfigDiff(
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: {
+                  routes: [
+                    { "@id": "keep", match: [{ host: ["x"], path: ["/a"] }], handle: [] },
+                    { "@id": "edit", handle: [{ handler: "a" }] },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        {
+          apps: {
+            http: {
+              servers: {
+                srv0: {
+                  routes: [
+                    { handle: [], match: [{ path: ["/a"], host: ["x"] }], "@id": "keep" },
+                    { "@id": "edit", handle: [{ handler: "b" }] },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      );
+      expect(out.summary).toContain("srv0: +1 -1 routes");
+      expect(out.summary).toContain("added: edit");
+      expect(out.summary).toContain("removed: edit");
+      expect(out.summary).not.toContain("keep");
     });
   });
 

@@ -399,47 +399,12 @@ describe("launcher: runtimePlan()", () => {
     // 0.24.0, 0.23.1, 0.23.0, 0.22.0, 0.21.x, 0.20.x, 0.19.x, their -dev builds and
     // 0.18.x were the floor or above it once; since the move to 0.29.0 they are below it.
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of [
-        // 0.28.x is below the floor; 0.28.1 pins the patch-position compare (a
-        // compare that only looked at major/minor would clear the floor).
-        "0.28.1",
-        "0.28.1-dev",
-        "0.28.0",
-        "0.28.0-dev",
-        "0.27.1",
-        "0.27.0",
-        "0.26.1",
-        "0.26.0",
-        "0.25.0",
-        "0.24.1",
-        "0.24.1-dev",
-        "0.24.0",
-        "0.24.0-dev",
-        "0.23.1",
-        "0.23.1-dev",
-        "0.23.0",
-        "0.23.0-dev",
-        "0.22.0",
-        "0.21.1",
-        "0.21.0",
-        "0.21.0-dev",
-        "0.20.2",
-        "0.20.1",
-        "0.20.0",
-        "0.20.0-dev",
-        "0.19.5",
-        "0.19.4",
-        "0.19.1",
-        "0.19.0",
-        "0.19.0-dev",
-        "0.18.9",
-        "0.18.0",
-        "0.17.0",
-        "0.15.2",
-        "0.9.0",
-        "0.8.2",
-        "0.0.1",
-      ]) {
+      // One representative per discriminating class, not every historical
+      // release: below-floor releases all decide at the minor component, so
+      // older entries add nothing. Kept: the nearest patch below the floor,
+      // a -dev form (parseVersion truncates it), the last release of the
+      // previous minor, a legacy 0.x and a near-zero version.
+      for (const hostOam of ["0.28.1", "0.28.0-dev", "0.28.0", "0.9.0", "0.0.1"]) {
         expect(runtimePlan({ mode, hostOam, sandbox: false }), `mode=${mode} hostOam=${hostOam}`).toBe("discover");
       }
     }
@@ -516,7 +481,6 @@ describe("launcher: pickNewest()", () => {
   it("skips binaries below the floor or with no readable version", () => {
     expect(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 29, 0])])?.path).toBe("good");
     expect(pickNewest([at("old", [0, 28, 0]), at("broken", null)])).toBeNull();
-    expect(pickNewest([at("old", [0, 24, 0]), at("broken", null)])).toBeNull();
     expect(pickNewest([])).toBeNull();
   });
 });
@@ -1276,6 +1240,7 @@ describe.skipIf(needsBuild)("launcher: sandbox grants", () => {
       "CADDY_API_TOKEN",
       "CADDY_LOAD_TIMEOUT",
       "CADDY_MAX_RETRIES",
+      "CADDY_MCP_READONLY",
       "CADDY_MCP_SNAPSHOT_DIR",
       "CADDY_TIMEOUT",
     ]);

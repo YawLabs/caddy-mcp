@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Read-only mode `CADDY_MCP_READONLY=1|true`.** Every mutating tool
+  (`caddy_config_set`, `caddy_config_delete`, `caddy_load`, `caddy_reverse_proxy`,
+  `caddy_add_route`, `caddy_remove_route`, `caddy_stop`) and every mutating action of
+  the mixed tools (`caddy_revert` save/apply, `caddy_config_by_id` set/delete,
+  `caddy_tls` set_*/add_tailscale_policy) refuses in-handler before any request or
+  snapshot, naming the flag and the allowed read actions. Read tools stay registered
+  and work for diagnosis. Any other non-empty value leaves the mode off and warns
+  once on stderr. Forwarded by the launcher's sandbox.
+- **`caddy_remove_route` snapshots the whole config before removing a route**, so an
+  accidental removal is undoable with `caddy_revert { action: "apply", index: 0,
+  confirm: true }`. Consecutive removals coalesce into one ring entry holding the
+  pre-burst config; a coalescing check against a per-process config-write counter
+  keeps a leaf write made in between from being coalesced away.
+- **`structuredContent` + `outputSchema`** on `caddy_list_routes` (server, listen,
+  routes[] with index/id/group/match/upstreams/handlerTypes/terminal, capped at 500),
+  `caddy_pki` (certificates as `{ subject, notAfter }`), `caddy_tls` (per-action
+  action/ok, plus configured/policies/issuer fields for status and the ECH object),
+  and `caddy_upstreams` (`healthy` per entry, `healthAvailable`).
+- **`caddy_revert` action `diff`**: read-only preview of what applying a snapshot
+  would change, no confirm needed; a successful `apply` now appends the same
+  structural diff summary (new `src/configdiff.ts`).
+- **`caddy_reverse_proxy` load-balancing and active health-check parameters**:
+  `loadBalancing`, `loadBalancingField`, `retries`, `tryInterval`, `tryDuration`,
+  and `healthCheck: { path, interval?, timeout?, status? }`, mapped to Caddy's
+  `load_balancing` and `health_checks.active` and written only when given.
+- **`caddy_upstreams health: true`** correlates Caddy's
+  `caddy_reverse_proxy_upstreams_healthy` metrics gauge into `healthy: true|false|null`
+  and a readable health block; a metrics failure degrades without failing the list.
+- **Three new workflow prompts**: `diagnose_upstream` (502/503 triage order),
+  `add_subdomain`, `migrate_caddyfile`. `rollback_config` now previews with `diff`.
+
 ## [2.8.4] — 2026-12-23
 
 ### Changed

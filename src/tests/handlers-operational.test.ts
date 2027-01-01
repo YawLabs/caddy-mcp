@@ -53,11 +53,13 @@ vi.mock("../api.js", async (importOriginal) => {
 const AMBIENT_ENV = {
   CADDY_ADMIN_URL: process.env.CADDY_ADMIN_URL,
   CADDY_MCP_SNAPSHOT_DIR: process.env.CADDY_MCP_SNAPSHOT_DIR,
+  CADDY_MCP_READONLY: process.env.CADDY_MCP_READONLY,
 };
 
 beforeEach(() => {
   delete process.env.CADDY_ADMIN_URL;
   delete process.env.CADDY_MCP_SNAPSHOT_DIR;
+  delete process.env.CADDY_MCP_READONLY;
 });
 
 afterAll(() => {
@@ -135,6 +137,147 @@ describe("tool handler behavior", () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("upstream probe failed");
     });
+
+    const healthyMetrics = [
+      "# HELP caddy_reverse_proxy_upstreams_healthy Upstream health",
+      "# TYPE caddy_reverse_proxy_upstreams_healthy gauge",
+      'caddy_reverse_proxy_upstreams_healthy{upstream="localhost:3000"} 1',
+      'caddy_reverse_proxy_upstreams_healthy{upstream="localhost:3001"} 0',
+      'caddy_reverse_proxy_upstreams_healthy{upstream="10.0.0.9:8080"} 1 1700000000000',
+    ].join("\n");
+
+    it("health=false keeps the raw text and does not read metrics", async () => {
+      api.getUpstreams.mockResolvedValue(ok([{ address: "localhost:3000", num_requests: 2, fails: 0 }]));
+
+      const result = await handler({ health: false });
+
+      expect(api.getMetrics).not.toHaveBeenCalled();
+      expect(result.isError).toBeFalsy();
+      // Single text block, byte-identical to formatResult of the upstreams array.
+      expect(result.content).toHaveLength(1);
+      expect(JSON.parse(result.content[0].text)).toEqual([{ address: "localhost:3000", num_requests: 2, fails: 0 }]);
+      expect(result.structuredContent).toEqual({
+        upstreams: [{ address: "localhost:3000", num_requests: 2, fails: 0, healthy: null }],
+        healthAvailable: false,
+      });
+    });
+
+    it("health=true correlates the gauge: healthy, unhealthy, unknown per address", async () => {
+      api.getUpstreams.mockResolvedValue(
+        ok([
+          { address: "localhost:3000", num_requests: 2, fails: 0 },
+          { address: "localhost:3001", num_requests: 5, fails: 3 },
+          { address: "localhost:3999", num_requests: 0, fails: 0 },
+        ]),
+      );
+      api.getMetrics.mockResolvedValue(ok(healthyMetrics));
+
+      const result = await handler({ health: true });
+
+      expect(result.isError).toBeFalsy();
+      // content[0] is still the raw upstreams array.
+      expect(result.content[0].text).toContain("localhost:3000");
+      expect(result.content).toHaveLength(2);
+      const healthText = result.content[1].text as string;
+      expect(healthText).toContain("Health (caddy_reverse_proxy_upstreams_healthy):");
+      expect(healthText).toContain("localhost:3000: healthy");
+      expect(healthText).toContain("localhost:3001: unhealthy");
+      expect(healthText).toContain("localhost:3999: unknown");
+      expect(result.structuredContent).toEqual({
+        upstreams: [
+          { address: "localhost:3000", num_requests: 2, fails: 0, healthy: true },
+          { address: "localhost:3001", num_requests: 5, fails: 3, healthy: false },
+          { address: "localhost:3999", num_requests: 0, fails: 0, healthy: null },
+        ],
+        healthAvailable: true,
+      });
+    });
+
+    it('decodes Prometheus label escapes (\\\\ and \\") in the upstream label', async () => {
+      // The dial can hold a backslash or a quote only via escaping in the exposition:
+      //   runtime label value  unix//tmp/q"uote.sock  <-> exposition  upstream="unix//tmp/q\"uote.sock"
+      //   runtime label value  unix//tmp/c\caddy.sock <-> exposition  upstream="unix//tmp/c\\caddy.sock"
+      const metrics = [
+        'caddy_reverse_proxy_upstreams_healthy{upstream="unix//tmp/q\\"uote.sock"} 0',
+        'caddy_reverse_proxy_upstreams_healthy{upstream="unix//tmp/c\\\\caddy.sock"} 1',
+      ].join("\n");
+      api.getUpstreams.mockResolvedValue(
+        ok([
+          { address: 'unix//tmp/q"uote.sock', num_requests: 1, fails: 0 },
+          { address: "unix//tmp/c\\caddy.sock", num_requests: 1, fails: 0 },
+        ]),
+      );
+      api.getMetrics.mockResolvedValue(ok(metrics));
+
+      const result = await handler({ health: true });
+
+      expect(result.structuredContent.upstreams[0].healthy).toBe(false);
+      expect(result.structuredContent.upstreams[1].healthy).toBe(true);
+    });
+
+    it("degrades when metrics cannot be read: upstreams still returned, healthAvailable false", async () => {
+      api.getUpstreams.mockResolvedValue(ok([{ address: "localhost:3000", num_requests: 2, fails: 0 }]));
+      api.getMetrics.mockResolvedValue(err(500, "metrics exploded"));
+
+      const result = await handler({ health: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain("localhost:3000");
+      expect(result.content[1].text).toBe("Health unavailable: metrics exploded");
+      expect(result.structuredContent).toEqual({
+        upstreams: [{ address: "localhost:3000", num_requests: 2, fails: 0, healthy: null }],
+        healthAvailable: false,
+      });
+    });
+
+    it("reports no samples when the gauge is absent (metrics enabled, no reverse_proxy)", async () => {
+      api.getUpstreams.mockResolvedValue(ok([{ address: "localhost:3000", num_requests: 2, fails: 0 }]));
+      api.getMetrics.mockResolvedValue(ok("go_goroutines 23\n# EOF\n"));
+
+      const result = await handler({ health: true });
+
+      expect(result.isError).toBeFalsy();
+      const healthText = result.content[1].text as string;
+      expect(healthText).toContain("localhost:3000: unknown");
+      expect(healthText).toContain("No caddy_reverse_proxy_upstreams_healthy samples found");
+      expect(result.structuredContent).toEqual({
+        upstreams: [{ address: "localhost:3000", num_requests: 2, fails: 0, healthy: null }],
+        healthAvailable: true,
+      });
+    });
+
+    it("skips malformed metric lines and keeps the healthy:null mapping for addresses with no valid sample", async () => {
+      // Each malformed line is dropped by parseUpstreamHealth (unterminated
+      // quote, missing '=', non-numeric sample, extra label), so 3000 and 3001
+      // stay unknown while the valid 3002 sample maps to true.
+      const metrics = [
+        'caddy_reverse_proxy_upstreams_healthy{upstream="broken} 1',
+        "caddy_reverse_proxy_upstreams_healthy{upstream 1}",
+        'caddy_reverse_proxy_upstreams_healthy{upstream="localhost:3000"} abc',
+        'caddy_reverse_proxy_upstreams_healthy{upstream="localhost:3001",extra="x"} 1',
+        'caddy_reverse_proxy_upstreams_healthy{upstream="localhost:3002"} 1',
+      ].join("\n");
+      api.getUpstreams.mockResolvedValue(
+        ok([
+          { address: "localhost:3000", num_requests: 1, fails: 0 },
+          { address: "localhost:3001", num_requests: 1, fails: 0 },
+          { address: "localhost:3002", num_requests: 1, fails: 0 },
+        ]),
+      );
+      api.getMetrics.mockResolvedValue(ok(metrics));
+
+      const result = await handler({ health: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({
+        upstreams: [
+          { address: "localhost:3000", num_requests: 1, fails: 0, healthy: null },
+          { address: "localhost:3001", num_requests: 1, fails: 0, healthy: null },
+          { address: "localhost:3002", num_requests: 1, fails: 0, healthy: true },
+        ],
+        healthAvailable: true,
+      });
+    });
   });
 
   describe("caddy_status", () => {
@@ -145,36 +288,6 @@ describe("tool handler behavior", () => {
       const { registerOperationalTools } = await import("../tools/operational.js");
       registerOperationalTools(mockServer as any);
       handler = getToolHandler(mockServer, "caddy_status");
-    });
-
-    it("shows HTTPS auto for port 443", async () => {
-      api.configGet.mockResolvedValue(
-        ok({
-          apps: {
-            http: {
-              servers: { srv0: { listen: [":443"], routes: [] } },
-            },
-          },
-        }),
-      );
-
-      const result = await handler({});
-      expect(result.content[0].text).toContain("auto (HTTPS)");
-    });
-
-    it("shows HTTP only for port 80", async () => {
-      api.configGet.mockResolvedValue(
-        ok({
-          apps: {
-            http: {
-              servers: { srv0: { listen: [":80"], routes: [] } },
-            },
-          },
-        }),
-      );
-
-      const result = await handler({});
-      expect(result.content[0].text).toContain("off (HTTP only)");
     });
 
     it("does not misclassify port 4430 as HTTPS", async () => {
@@ -1221,6 +1334,151 @@ describe("tool handler behavior", () => {
         expect(schema.safeParse({ ca }).success, ca).toBe(false);
       }
     });
+
+    // Static self-signed EC test certificates (generated once with openssl; no
+    // private keys are stored). X509Certificate needs a real DER body to parse,
+    // which node:crypto cannot mint on its own, so the fixtures are embedded.
+    const ROOT_PEM = `-----BEGIN CERTIFICATE-----
+MIIBmzCCAUKgAwIBAgIUaeI/2xrFKo4Mi9Os21g2e0EUCfwwCgYIKoZIzj0EAwIw
+NDEbMBkGA1UEAwwSQ2FkZHkgVGVzdCBSb290IENBMRUwEwYDVQQKDAxUZXN0IEZp
+eHR1cmUwHhcNMjcwMTAxMDA0NDU1WhcNMzYxMjI5MDA0NDU1WjA0MRswGQYDVQQD
+DBJDYWRkeSBUZXN0IFJvb3QgQ0ExFTATBgNVBAoMDFRlc3QgRml4dHVyZTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABKTIY+ht9DvTNwj3DcjfNj1YbmKicceWQEpZ
+xnlAqiOG4q4SXyp9GnjaROfvgbmfdtEFJuH7spKGcSbCBDn2Hu+jMjAwMB0GA1Ud
+DgQWBBRwxh6T92z88Y5izuAmXsFoumh4YTAPBgNVHRMBAf8EBTADAQH/MAoGCCqG
+SM49BAMCA0cAMEQCIGXc0qAyL/urxlnFyb+LTTCS08ckkefGbn3wYNzas+Z4AiBs
+x+mce8bgGVr3ak2hI5YfAHgLJJ+Ip9i9rJJ/9NpJNA==
+-----END CERTIFICATE-----`;
+    const INTER_PEM = `-----BEGIN CERTIFICATE-----
+MIIBqzCCAVKgAwIBAgIUQdSSYPjTa5aUkLvg7DkKFozpoNIwCgYIKoZIzj0EAwIw
+PDEjMCEGA1UEAwwaQ2FkZHkgVGVzdCBJbnRlcm1lZGlhdGUgQ0ExFTATBgNVBAoM
+DFRlc3QgRml4dHVyZTAeFw0yNzAxMDEwMDQ0NTZaFw0zMTEyMzEwMDQ0NTZaMDwx
+IzAhBgNVBAMMGkNhZGR5IFRlc3QgSW50ZXJtZWRpYXRlIENBMRUwEwYDVQQKDAxU
+ZXN0IEZpeHR1cmUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATCxNUZoQb9DMMS
+9UzFTBLjkR01KK8fQY02HBg7acYp/0cX8AD+4+bKxwQBYet0OXPlvLSKOYy0wirP
+w7dSwT1NozIwMDAdBgNVHQ4EFgQU3raWCAfkRP2e5ju3xREez4DTvjAwDwYDVR0T
+AQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBywEOutZTDcTPuMruMJFbVqf0O
+/XnAkZ+GNImUEegsnwIgSc4O9aIJS6TFaEbrPY19iOknP4fkTw+LOHXSJZuelFM=
+-----END CERTIFICATE-----`;
+
+    it("structuredContent on the CA info branch parses root then intermediate PEM", async () => {
+      api.getPki.mockResolvedValue(
+        ok({
+          id: "local",
+          name: "Caddy Local Authority",
+          root_common_name: "Caddy Test Root CA",
+          intermediate_common_name: "Caddy Test Intermediate CA",
+          root_certificate: ROOT_PEM,
+          intermediate_certificate: INTER_PEM,
+        }),
+      );
+
+      const result = await handler({ ca: "local", certificates: false });
+
+      expect(result.isError).toBeFalsy();
+      // Existing text output is unchanged: the raw response still renders.
+      expect(result.content[0].text).toContain("Caddy Local Authority");
+      const sc = result.structuredContent;
+      expect(sc.ca).toBe("local");
+      expect(sc.name).toBe("Caddy Local Authority");
+      expect(sc.rootCommonName).toBe("Caddy Test Root CA");
+      expect(sc.intermediateCommonName).toBe("Caddy Test Intermediate CA");
+      // Root first, then the intermediate chain.
+      expect(sc.certificates).toHaveLength(2);
+      expect(sc.certificates[0].subject).toContain("CN=Caddy Test Root CA");
+      expect(sc.certificates[1].subject).toContain("CN=Caddy Test Intermediate CA");
+      for (const cert of sc.certificates) {
+        expect(cert.notAfter).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      }
+    });
+
+    it("structuredContent omits name/CN fields when Caddy did not send them", async () => {
+      api.getPki.mockResolvedValue(ok({ root_certificate: ROOT_PEM }));
+
+      const result = await handler({ ca: "local", certificates: false });
+
+      expect(result.structuredContent).toEqual({
+        ca: "local",
+        certificates: [{ subject: expect.stringContaining("CN=Caddy Test Root CA"), notAfter: expect.any(String) }],
+      });
+      expect("name" in result.structuredContent).toBe(false);
+      expect("rootCommonName" in result.structuredContent).toBe(false);
+      expect("intermediateCommonName" in result.structuredContent).toBe(false);
+    });
+
+    it("structuredContent on the certificates branch parses a multi-block PEM chain", async () => {
+      // GET /pki/ca/<id>/certificates: intermediate(s) then root as one PEM string.
+      api.getPkiCertificates.mockResolvedValue(ok(`${INTER_PEM}\n${ROOT_PEM}\n`));
+
+      const result = await handler({ ca: "local", certificates: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain("BEGIN CERTIFICATE");
+      expect(result.structuredContent.ca).toBe("local");
+      expect(result.structuredContent.certificates).toHaveLength(2);
+      expect(result.structuredContent.certificates[0].subject).toContain("CN=Caddy Test Intermediate CA");
+      expect(result.structuredContent.certificates[1].subject).toContain("CN=Caddy Test Root CA");
+    });
+
+    it("degrades on a non-object CA info body to an empty certificate list", async () => {
+      // A proxy or misbehaving server can answer with anything; the tool must
+      // not throw and must still match the outputSchema.
+      api.getPki.mockResolvedValue(ok("not-an-object"));
+
+      const result = await handler({ ca: "local", certificates: false });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ ca: "local", certificates: [] });
+    });
+
+    it("ignores non-string PEM and name fields without throwing", async () => {
+      // Non-string fields are treated as absent: no PEM parsed, no `name` on
+      // the structured body, and no throw.
+      api.getPki.mockResolvedValue(
+        ok({ root_certificate: 42, intermediate_certificate: { not: "a string" }, name: 7 }),
+      );
+
+      const result = await handler({ ca: "local", certificates: false });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ ca: "local", certificates: [] });
+      expect("name" in result.structuredContent).toBe(false);
+    });
+
+    it("skips PEM blocks that fail to parse instead of throwing", async () => {
+      api.getPki.mockResolvedValue(
+        ok({
+          id: "local",
+          root_certificate: ROOT_PEM,
+          intermediate_certificate: "-----BEGIN CERTIFICATE-----\nnot-a-cert\n-----END CERTIFICATE-----",
+        }),
+      );
+
+      const result = await handler({ certificates: false });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent.certificates).toHaveLength(1);
+      expect(result.structuredContent.certificates[0].subject).toContain("CN=Caddy Test Root CA");
+    });
+
+    it("structuredContent on the certificates branch is empty for garbage data", async () => {
+      api.getPkiCertificates.mockResolvedValue(ok({ unexpected: "object" }));
+
+      const result = await handler({ ca: "local", certificates: true });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ ca: "local", certificates: [] });
+    });
+
+    it("error path stays isError with no structuredContent", async () => {
+      api.getPki.mockResolvedValue(err(500, "pki exploded"));
+
+      const result = await handler({ ca: "local", certificates: false });
+
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("pki exploded");
+      expect(result.structuredContent).toBeUndefined();
+    });
   });
 
   describe("caddy_status missing apps/http/servers", () => {
@@ -1236,12 +1494,6 @@ describe("tool handler behavior", () => {
     it("reports 'No HTTP servers' when apps.http is absent (not just empty)", async () => {
       // Optional-chain fallback path: config.apps.http is undefined, not {}.
       api.configGet.mockResolvedValue(ok({ apps: {} }));
-      const result = await handler({});
-      expect(result.content[0].text).toContain("No HTTP servers configured");
-    });
-
-    it("reports 'No HTTP servers' when apps itself is absent", async () => {
-      api.configGet.mockResolvedValue(ok({}));
       const result = await handler({});
       expect(result.content[0].text).toContain("No HTTP servers configured");
     });

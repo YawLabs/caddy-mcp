@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { ApiResponse } from "../api.js";
 import * as api from "../api.js";
 import { formatResult } from "../format.js";
+import { isReadOnly, readOnlyActionRefusal } from "../readonly.js";
 
 /**
  * The ACME issuer fields this tool can set. Each maps 1:1 onto a field of
@@ -431,6 +432,20 @@ export function registerTlsTools(server: McpServer) {
               "creates -- keeps retrying and issues no certificate at all.",
           ),
       },
+      // Covers every non-isError result. The MCP SDK rejects any non-error
+      // result without structuredContent once an outputSchema is declared, so
+      // every success path below attaches it (errors carry isError and are
+      // skipped by the SDK's output validation).
+      outputSchema: {
+        action: z.string(),
+        ok: z.boolean(),
+        configured: z.boolean().optional(),
+        email: z.string().optional(),
+        ca: z.string().optional(),
+        profile: z.string().optional(),
+        policies: z.array(z.unknown()).optional(),
+        ech: z.unknown().optional(),
+      },
       annotations:
         // destructiveHint is TRUE for the same reason as caddy_config_set's: a host
         // gates on the hint before it sees the action, so the worst case decides.
@@ -440,6 +455,18 @@ export function registerTlsTools(server: McpServer) {
         { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },
     async ({ action, email, ca, profile, subjects }) => {
+      // Read-only mode allows the two read actions; every set_* and
+      // add_tailscale_policy writes apps/tls, so they are refused up front.
+      if (isReadOnly() && action !== "status" && action !== "ech_status") {
+        return readOnlyActionRefusal("caddy_tls", action, ["status", "ech_status"]);
+      }
+      // The per-action result, with structuredContent attached once at the end
+      // instead of on every branch: the MCP SDK rejects a non-error result that
+      // lacks structuredContent whenever an outputSchema is declared. Errors
+      // carry isError and are returned untouched.
+      let result: { content: Array<{ type: "text"; text: string }>; isError?: boolean } | undefined;
+      let extras: Record<string, unknown> = {};
+
       if (action === "status") {
         const tlsRes = await api.configGet("apps/tls");
         // An instance with no explicit TLS config is an ordinary state, not a failure,
@@ -448,7 +475,7 @@ export function registerTlsTools(server: McpServer) {
         // used to reach the caller as a raw Go error. Say what it means instead. The
         // 200 null case gets the same sentence rather than the bare word "null".
         if (isAbsentOnGet(tlsRes)) {
-          return {
+          result = {
             content: [
               {
                 type: "text" as const,
@@ -458,10 +485,27 @@ export function registerTlsTools(server: McpServer) {
               },
             ],
           };
+          extras = { configured: false, policies: [] };
+        } else {
+          result = formatResult(tlsRes);
+          // Structured fields mirror what the text shows: automation.policies if
+          // it is an array, and email/ca/profile from the same issuer
+          // firstPolicyIssuer walks (policies[0].issuers[0]) so a host reading
+          // structuredContent sees what set_* would update.
+          const data = isPlainObject(tlsRes.data) ? tlsRes.data : {};
+          const automation = isPlainObject(data.automation) ? data.automation : {};
+          const policies = Array.isArray(automation.policies) ? automation.policies : [];
+          const walk = firstPolicyIssuer(policies);
+          const issuer = walk.ok ? walk.issuer : undefined;
+          extras = {
+            configured: true,
+            policies,
+            ...(issuer && typeof issuer.email === "string" ? { email: issuer.email } : {}),
+            ...(issuer && typeof issuer.ca === "string" ? { ca: issuer.ca } : {}),
+            ...(issuer && typeof issuer.profile === "string" ? { profile: issuer.profile } : {}),
+          };
         }
-        return formatResult(tlsRes);
-      }
-      if (action === "ech_status") {
+      } else if (action === "ech_status") {
         // Encrypted ClientHello lives at apps/tls/encrypted_client_hello (Caddy 2.10+)
         // -- NOT apps/tls/ech, which is what this action read until 2.5.3. `ech` is
         // only the Caddyfile global option; the JSON tag on the TLS app is
@@ -489,7 +533,7 @@ export function registerTlsTools(server: McpServer) {
         // anything else (a 5xx, an auth failure, a 404 from some other layer) is a real
         // read failure and goes out verbatim.
         if (isAbsentOnGet(echRes)) {
-          return {
+          result = {
             content: [
               {
                 type: "text" as const,
@@ -501,22 +545,21 @@ export function registerTlsTools(server: McpServer) {
               },
             ],
           };
+          extras = { configured: false, ech: null };
+        } else {
+          result = formatResult(echRes);
+          extras = { configured: true, ech: echRes.data };
         }
-        return formatResult(echRes);
-      }
-      if (action === "set_email") {
+      } else if (action === "set_email") {
         if (!email) return missingArgError("email is required for set_email action");
-        return setIssuerField("email", email, "ACME email");
-      }
-      if (action === "set_acme_ca") {
+        result = await setIssuerField("email", email, "ACME email");
+      } else if (action === "set_acme_ca") {
         if (!ca) return missingArgError("ca is required for set_acme_ca action");
-        return setIssuerField("ca", ca, "ACME CA");
-      }
-      if (action === "set_acme_profile") {
+        result = await setIssuerField("ca", ca, "ACME CA");
+      } else if (action === "set_acme_profile") {
         if (!profile) return missingArgError("profile is required for set_acme_profile action");
-        return setIssuerField("profile", profile, "ACME profile");
-      }
-      if (action === "add_tailscale_policy") {
+        result = await setIssuerField("profile", profile, "ACME profile");
+      } else if (action === "add_tailscale_policy") {
         if (!subjects || subjects.length === 0) {
           return missingArgError("subjects is required for add_tailscale_policy action");
         }
@@ -534,14 +577,14 @@ export function registerTlsTools(server: McpServer) {
         const existing = await api.configGet<{ automation?: { policies?: unknown[] } }>("apps/tls");
         const absent = isAbsentOnGet(existing);
         if (absent) {
-          return formatResult(await api.configPut("apps/tls", { automation: { policies: [policy] } }));
-        }
-        // A failed GET that is not "not set" (a 5xx, a 404 from a proxy, auth) is a
-        // read failure, not a missing config: surface it as the error it is rather
-        // than echoing the response body as if it were the tool's answer.
-        if (!existing.ok) return formatResult(existing);
-        if (!isPlainObject(existing.data)) {
-          return {
+          result = formatResult(await api.configPut("apps/tls", { automation: { policies: [policy] } }));
+        } else if (!existing.ok) {
+          // A failed GET that is not "not set" (a 5xx, a 404 from a proxy, auth) is a
+          // read failure, not a missing config: surface it as the error it is rather
+          // than echoing the response body as if it were the tool's answer.
+          result = formatResult(existing);
+        } else if (!isPlainObject(existing.data)) {
+          result = {
             isError: true,
             content: [
               {
@@ -553,84 +596,95 @@ export function registerTlsTools(server: McpServer) {
               },
             ],
           };
-        }
-        const automation = existing.data.automation;
-        // Caddy's TLS.Validate (v2.11.4) refuses a host named in two automation
-        // policies ("cannot apply more than one automation policy to host"), so
-        // appending a second policy for the same subjects would always fail the
-        // load. A repeat of THIS tool's own policy is a no-op (idempotentHint);
-        // subjects already claimed by some other policy are refused up front.
-        const existingPolicies =
-          isPlainObject(automation) && Array.isArray((automation as { policies?: unknown }).policies)
-            ? (automation as { policies: unknown[] }).policies
-            : [];
-        // Subject lists are compared as case-insensitive SETS: Caddy lowercases
-        // (punycode) subjects in Provision (automation.go:182) and order does not
-        // matter to it, so the same policy written ["b","a"] must still count as
-        // "already present" against ["a","b"].
-        const subjectSet = (v: unknown): string[] | undefined =>
-          Array.isArray(v) && v.every((s) => typeof s === "string")
-            ? [...new Set(v.map((s) => (s as string).toLowerCase()))].sort()
-            : undefined;
-        const withoutSubjects = (o: Record<string, unknown>): Record<string, unknown> => {
-          const { subjects: _subjects, ...rest } = o;
-          return rest;
-        };
-        const wantedSubjects = subjectSet(subjects) ?? [];
-        const wantedRest = withoutSubjects(policy);
-        const samePolicy = (p: unknown): boolean => {
-          if (!isPlainObject(p)) return false;
-          const pSubs = subjectSet(p.subjects);
-          if (!pSubs || pSubs.length !== wantedSubjects.length) return false;
-          if (!pSubs.every((s, i) => s === wantedSubjects[i])) return false;
-          // The rest of the policy (get_certificate etc.) must also match exactly.
-          return sameJson(withoutSubjects(p), wantedRest);
-        };
-        const ourIndex = existingPolicies.findIndex(samePolicy);
-        if (ourIndex !== -1) {
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: `Tailscale policy for ${JSON.stringify(subjects)} is already in apps/tls.automation.policies[${ourIndex}]; nothing changed.`,
-              },
-            ],
+        } else {
+          const automation = existing.data.automation;
+          // Caddy's TLS.Validate (v2.11.4) refuses a host named in two automation
+          // policies ("cannot apply more than one automation policy to host"), so
+          // appending a second policy for the same subjects would always fail the
+          // load. A repeat of THIS tool's own policy is a no-op (idempotentHint);
+          // subjects already claimed by some other policy are refused up front.
+          const existingPolicies =
+            isPlainObject(automation) && Array.isArray((automation as { policies?: unknown }).policies)
+              ? (automation as { policies: unknown[] }).policies
+              : [];
+          // Subject lists are compared as case-insensitive SETS: Caddy lowercases
+          // (punycode) subjects in Provision (automation.go:182) and order does not
+          // matter to it, so the same policy written ["b","a"] must still count as
+          // "already present" against ["a","b"].
+          const subjectSet = (v: unknown): string[] | undefined =>
+            Array.isArray(v) && v.every((s) => typeof s === "string")
+              ? [...new Set(v.map((s) => (s as string).toLowerCase()))].sort()
+              : undefined;
+          const withoutSubjects = (o: Record<string, unknown>): Record<string, unknown> => {
+            const { subjects: _subjects, ...rest } = o;
+            return rest;
           };
-        }
-        const claimed: string[] = [];
-        for (const p of existingPolicies) {
-          const subs = isPlainObject(p) && Array.isArray(p.subjects) ? p.subjects : [];
-          for (const s of subs) {
-            if (typeof s === "string" && subjects.some((sub) => sub.toLowerCase() === s.toLowerCase())) claimed.push(s);
+          const wantedSubjects = subjectSet(subjects) ?? [];
+          const wantedRest = withoutSubjects(policy);
+          const samePolicy = (p: unknown): boolean => {
+            if (!isPlainObject(p)) return false;
+            const pSubs = subjectSet(p.subjects);
+            if (!pSubs || pSubs.length !== wantedSubjects.length) return false;
+            if (!pSubs.every((s, i) => s === wantedSubjects[i])) return false;
+            // The rest of the policy (get_certificate etc.) must also match exactly.
+            return sameJson(withoutSubjects(p), wantedRest);
+          };
+          const ourIndex = existingPolicies.findIndex(samePolicy);
+          if (ourIndex !== -1) {
+            result = {
+              content: [
+                {
+                  type: "text" as const,
+                  text: `Tailscale policy for ${JSON.stringify(subjects)} is already in apps/tls.automation.policies[${ourIndex}]; nothing changed.`,
+                },
+              ],
+            };
+          } else {
+            const claimed: string[] = [];
+            for (const p of existingPolicies) {
+              const subs = isPlainObject(p) && Array.isArray(p.subjects) ? p.subjects : [];
+              for (const s of subs) {
+                if (typeof s === "string" && subjects.some((sub) => sub.toLowerCase() === s.toLowerCase())) {
+                  claimed.push(s);
+                }
+              }
+            }
+            if (claimed.length > 0) {
+              result = {
+                isError: true,
+                content: [
+                  {
+                    type: "text" as const,
+                    text:
+                      `Error: ${JSON.stringify(claimed)} ${claimed.length === 1 ? "is" : "are"} already in another automation policy under ` +
+                      `apps/tls.automation.policies. Caddy refuses a host in more than one policy ("cannot apply more than one ` +
+                      `automation policy to host"), so nothing was written. Run caddy_tls status to see the existing policies and ` +
+                      `edit the intended one with caddy_config_set (path 'apps/tls/automation/policies').`,
+                  },
+                ],
+              };
+            } else {
+              const merged = isPlainObject(automation)
+                ? { ...existing.data, automation: { ...automation, policies: [...existingPolicies, policy] } }
+                : { ...existing.data, automation: { policies: [policy] } };
+              result = formatResult(await api.configPatch("apps/tls", merged));
+            }
           }
         }
-        if (claimed.length > 0) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text" as const,
-                text:
-                  `Error: ${JSON.stringify(claimed)} ${claimed.length === 1 ? "is" : "are"} already in another automation policy under ` +
-                  `apps/tls.automation.policies. Caddy refuses a host in more than one policy ("cannot apply more than one ` +
-                  `automation policy to host"), so nothing was written. Run caddy_tls status to see the existing policies and ` +
-                  `edit the intended one with caddy_config_set (path 'apps/tls/automation/policies').`,
-              },
-            ],
-          };
-        }
-        const merged = isPlainObject(automation)
-          ? { ...existing.data, automation: { ...automation, policies: [...existingPolicies, policy] } }
-          : { ...existing.data, automation: { policies: [policy] } };
-        return formatResult(await api.configPatch("apps/tls", merged));
+      } else {
+        // Unreachable, and deliberately not live error handling: zod rejects any value
+        // outside the enum before this handler runs, and every member is handled above.
+        // TypeScript still demands a terminal return, so this one doubles as an
+        // exhaustiveness assertion -- add a member to the action enum without a branch for
+        // it and the assignment to `never` stops compiling, here, at the omission.
+        const unhandled: never = action;
+        return { isError: true, content: [{ type: "text" as const, text: `Unknown action: ${String(unhandled)}` }] };
       }
-      // Unreachable, and deliberately not live error handling: zod rejects any value
-      // outside the enum before this handler runs, and every member is handled above.
-      // TypeScript still demands a terminal return, so this one doubles as an
-      // exhaustiveness assertion -- add a member to the action enum without a branch for
-      // it and the assignment to `never` stops compiling, here, at the omission.
-      const unhandled: never = action;
-      return { isError: true, content: [{ type: "text" as const, text: `Unknown action: ${String(unhandled)}` }] };
+
+      // Every non-isError result needs structuredContent (the SDK validates it
+      // against outputSchema). Error results keep their plain shape.
+      if (result.isError) return result;
+      return { ...result, structuredContent: { action, ok: true, ...extras } };
     },
   );
 }
